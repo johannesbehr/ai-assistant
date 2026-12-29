@@ -1,0 +1,87 @@
+services:
+  whisper:
+    build:
+      context: ./whisper
+      dockerfile: Dockerfile
+    container_name: ai-whisper
+    restart: unless-stopped
+    environment:
+      WHISPER_MODEL: base
+      HF_HOME: /models
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./models:/models
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      - web
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5m
+
+  piper:
+    build:
+      context: ./piper
+      dockerfile: Dockerfile
+    container_name: ai-piper
+    restart: unless-stopped
+    volumes:
+      - ./piper/voices:/data
+    ports:
+      - "127.0.0.1:5000:5000"
+    networks:
+      - web
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 2m
+
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: ai-assistant
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+    environment:
+      WHISPER_URL: http://ai-whisper:8000
+      PIPER_URL: http://ai-piper:5000
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "192.168.178.47:8090:8080"
+    networks:
+      - web
+    depends_on:
+      - whisper
+      - piper
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+networks:
+  web:
+    external: true
