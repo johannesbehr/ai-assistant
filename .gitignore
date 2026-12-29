@@ -1,0 +1,32 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+data/config.json
+
+# Runtime data, logs and model caches
+data/
+models/
+cache/
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local backups and temporary files
+*.bak
+*.bak-*
+*.old
+*.tmp
+*.swp
