@@ -65,7 +65,7 @@ services:
       PYTHONUNBUFFERED: "1"
     ports:
       - "127.0.0.1:8080:8080"
-      - "192.168.178.47:8090:8080"
+      - "8090:8080"
     networks:
       - web
     depends_on:
