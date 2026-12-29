@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Assistant – Verwaltung und Sprachtest</title>
+<style>
+* { box-sizing: border-box; }
+body {
+    margin: 0;
+    padding: 30px 16px;
+    background: #f1f3f6;
+    color: #202630;
+    font: 16px Arial, sans-serif;
+}
+main { max-width: 700px; margin: auto; }
+h1 { font-size: 25px; margin-bottom: 6px; }
+h2 { font-size: 20px; margin-top: 0; }
+.subtitle { color: #657080; margin-bottom: 25px; }
+section {
+    background: white;
+    padding: 24px;
+    border-radius: 12px;
+    margin-bottom: 18px;
+    box-shadow: 0 2px 8px #0000000c;
+}
+label { display: block; font-weight: bold; margin: 18px 0 7px; }
+select, input, textarea {
+    width: 100%;
+    padding: 12px;
+    border: 1px solid #cbd1da;
+    border-radius: 7px;
+    font-size: 16px;
+}
+textarea { min-height: 85px; resize: vertical; font-family: inherit; }
+button {
+    border: 0;
+    border-radius: 7px;
+    padding: 12px 18px;
+    margin: 12px 8px 0 0;
+    background: #245caa;
+    color: white;
+    font-size: 15px;
+    cursor: pointer;
+}
+button.secondary { background: #536273; }
+button.record { background: #b52e35; }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button:hover:not(:disabled) { opacity: .9; }
+.status {
+    margin-top: 18px;
+    padding: 12px;
+    border-radius: 7px;
+    background: #eef1f5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.hint { color: #697586; font-size: 13px; line-height: 1.5; }
+.result {
+    margin-top: 16px;
+    padding: 14px;
+    background: #f5f7fa;
+    border-radius: 8px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    min-height: 42px;
+}
+.result strong { display: block; margin-bottom: 6px; }
+audio { display: block; width: 100%; margin-top: 12px; }
+#recordingState { font-weight: bold; margin-top: 12px; }
+#recordingState.active { color: #b52e35; }
+hr { border: 0; border-top: 1px solid #e2e6eb; margin: 24px 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>AI Assistant</h1>
+<div class="subtitle">Verwaltung und Sprachtest</div>
+
+<section>
+<h2>Sprachassistent testen</h2>
+<p class="hint">
+Nimm eine kurze Sprachnachricht auf. Whisper erkennt deine Sprache,
+Gemini formuliert eine Antwort und Piper spricht sie anschließend.
+</p>
+
+<div>
+    <button class="record" id="startRecording" onclick="startRecording()">Aufnahme starten</button>
+    <button class="secondary" id="stopRecording" onclick="stopRecording()" disabled>Aufnahme stoppen</button>
+</div>
+
+<div id="recordingState">Noch keine Aufnahme.</div>
+<audio id="recordedAudio" controls hidden></audio>
+
+<div>
+    <button id="sendRecording" onclick="sendRecording()" disabled>Aufnahme absenden</button>
+</div>
+
+<div class="result" id="transcriptResult">
+    <strong>Erkannter Text</strong>
+    <span id="transcript">Noch keine Spracherkennung.</span>
+</div>
+
+<div class="result" id="replyResult">
+    <strong>Antwort des Assistenten</strong>
+    <span id="reply">Noch keine Antwort.</span>
+</div>
+
+<label for="replyAudio">Sprachantwort von Piper</label>
+<audio id="replyAudio" controls></audio>
+
+<div class="status" id="voiceStatus">Bereit für eine Aufnahme.</div>
+
+<hr>
+
+<h2>Texttest</h2>
+<p class="hint">Alternativ kannst du eine Nachricht direkt als Text senden.</p>
+<textarea id="textInput" placeholder="Schreibe hier eine Nachricht ..."></textarea>
+<button onclick="sendText()">Text absenden</button>
+<audio id="textAudio" controls></audio>
+<div class="result">
+    <strong>Textantwort</strong>
+    <span id="textReply">Noch keine Antwort.</span>
+</div>
+<div class="status" id="textStatus">Bereit.</div>
+</section>
+
+<section>
+<h2>Provider und Modell</h2>
+
+<label for="provider">KI-Anbieter</label>
+<select id="provider">
+    <option value="gemini">Google Gemini</option>
+    <option value="openai">OpenAI</option>
+</select>
+
+<label for="model">Modell</label>
+<input id="model" type="text" placeholder="Modellbezeichnung">
+
+<label for="key">API-Schlüssel</label>
+<input id="key" type="password" autocomplete="new-password"
+       placeholder="Leer lassen, um den gespeicherten Schlüssel zu behalten">
+
+<div class="hint" id="keyinfo"></div>
+
+<button onclick="saveConfig()">Einstellungen speichern</button>
+<button class="secondary" onclick="testConnection()">Verbindung testen</button>
+<div class="status" id="configStatus">Lade Konfiguration ...</div>
+</section>
+
+<section>
+<h2>Hinweise</h2>
+<p class="hint">
+Der API-Schlüssel wird ausschließlich auf dem Server gespeichert.
+Die Anzeige zeigt nur einen gekürzten Ausschnitt des gespeicherten Schlüssels.
+Ein neuer Schlüssel ersetzt den bisherigen Schlüssel des ausgewählten Providers.
+</p>
+<p class="hint">
+Der Verbindungstest führt eine kurze echte Anfrage an das ausgewählte Modell aus.
+Bitte zuerst die Einstellungen speichern.
+</p>
+<p class="hint">
+Für den Mikrofonzugriff benötigt der Browser eine sichere Verbindung (HTTPS)
+oder localhost. Beim ersten Start muss der Mikrofonzugriff erlaubt werden.
+</p>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+let mediaRecorder = null;
+let recordedChunks = [];
+let recordedBlob = null;
+let recordedUrl = null;
+let replyUrl = null;
+let textAudioUrl = null;
+
+async function startRecording() {
+    try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            throw new Error("Mikrofonzugriff nicht verfügbar. Bitte die Webseite über HTTPS öffnen.");
+        }
+
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        recordedChunks = [];
+        recordedBlob = null;
+
+        const options = {};
+        if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) {
+            options.mimeType = "audio/webm;codecs=opus";
+        } else if (MediaRecorder.isTypeSupported("audio/webm")) {
+            options.mimeType = "audio/webm";
+        }
+
+        mediaRecorder = new MediaRecorder(stream, options);
+
+        mediaRecorder.ondataavailable = event => {
+            if (event.data && event.data.size > 0) recordedChunks.push(event.data);
+        };
+
+        mediaRecorder.onstop = () => {
+            recordedBlob = new Blob(recordedChunks, {
+                type: mediaRecorder.mimeType || "audio/webm"
+            });
+
+            if (recordedUrl) URL.revokeObjectURL(recordedUrl);
+            recordedUrl = URL.createObjectURL(recordedBlob);
+
+            $("recordedAudio").src = recordedUrl;
+            $("recordedAudio").hidden = false;
+            $("sendRecording").disabled = false;
+            $("recordingState").textContent =
+                "Aufnahme abgeschlossen (" + Math.round(recordedBlob.size / 1024) + " KB).";
+            $("recordingState").classList.remove("active");
+            $("voiceStatus").textContent = "Aufnahme bereit zum Absenden.";
+            stream.getTracks().forEach(track => track.stop());
+        };
+
+        mediaRecorder.start();
+        $("startRecording").disabled = true;
+        $("stopRecording").disabled = false;
+        $("sendRecording").disabled = true;
+        $("recordingState").textContent = "● Aufnahme läuft ...";
+        $("recordingState").classList.add("active");
+        $("voiceStatus").textContent = "Mikrofon ist aktiv.";
+        $("transcript").textContent = "Warte auf Aufnahme ...";
+        $("reply").textContent = "Warte auf Antwort ...";
+    } catch (error) {
+        $("voiceStatus").textContent = "Aufnahmefehler: " + error.message;
+    }
+}
+
+function stopRecording() {
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        mediaRecorder.stop();
+    }
+    $("startRecording").disabled = false;
+    $("stopRecording").disabled = true;
+}
+
+// Gemeinsame Gesprächssitzung für Text und Sprache
+let sessionId = null;
+
+async function sendRecording() {
+    if (!recordedBlob) return;
+
+    $("sendRecording").disabled = true;
+    $("voiceStatus").textContent = "Sende Aufnahme an den Sprachassistenten ...";
+    $("transcript").textContent = "Whisper verarbeitet die Aufnahme ...";
+    $("reply").textContent = "Gemini wird befragt ...";
+
+    try {
+        const formData = new FormData();
+        const extension = recordedBlob.type.includes("ogg") ? "ogg" :
+                          recordedBlob.type.includes("mp4") ? "m4a" : "webm";
+
+        formData.append("file", recordedBlob, "aufnahme." + extension);
+        if (sessionId) formData.append("session_id", sessionId);
+
+        const response = await fetch("/assistant/voice", {
+            method: "POST",
+            body: formData
+        });
+
+        if (!response.ok) {
+            let message = "HTTP " + response.status;
+            try {
+                const error = await response.json();
+                message = error.detail || message;
+            } catch (_) {}
+            throw new Error(message);
+        }
+
+        sessionId = response.headers.get("X-Session-ID") || sessionId;
+
+        const transcript = response.headers.get("X-Transcript") || "(Kein Text erkannt)";
+        const answer = response.headers.get("X-Assistant-Reply") || "(Keine Antwort erhalten)";
+
+        $("transcript").textContent = transcript;
+        $("reply").textContent = answer;
+
+        const audioBlob = await response.blob();
+        if (replyUrl) URL.revokeObjectURL(replyUrl);
+        replyUrl = URL.createObjectURL(audioBlob);
+
+        $("replyAudio").src = replyUrl;
+        $("voiceStatus").textContent =
+            "Verarbeitung erfolgreich. Sprachantwort wird abgespielt.";
+
+        try {
+            await $("replyAudio").play();
+        } catch (_) {
+            $("voiceStatus").textContent =
+                "Antwort bereit. Bitte zum Abspielen auf die Wiedergabetaste drücken.";
+        }
+    } catch (error) {
+        $("voiceStatus").textContent = "Fehler: " + error.message;
+    } finally {
+        $("sendRecording").disabled = false;
+    }
+}
+
+async function sendText() {
+    const text = $("textInput").value.trim();
+    if (!text) {
+        $("textStatus").textContent = "Bitte zuerst einen Text eingeben.";
+        return;
+    }
+
+    $("textStatus").textContent = "Verarbeite Text ...";
+    $("textReply").textContent = "Warte auf Antwort ...";
+
+    try {
+        const response = await fetch("/assistant/chat", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({text, session_id: sessionId})
+        });
+
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "HTTP " + response.status);
+
+        sessionId = result.session_id || sessionId;
+
+        $("textReply").textContent = result.answer || "(Keine Antwort)";
+        const binary = atob(result.audio_base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+
+        const blob = new Blob([bytes], {type: "audio/wav"});
+        if (textAudioUrl) URL.revokeObjectURL(textAudioUrl);
+        textAudioUrl = URL.createObjectURL(blob);
+        $("textAudio").src = textAudioUrl;
+        $("textStatus").textContent = "Antwort erfolgreich erzeugt.";
+
+        try { await $("textAudio").play(); } catch (_) {}
+    } catch (error) {
+        $("textStatus").textContent = "Fehler: " + error.message;
+    }
+}
+
+function setConfigStatus(message) {
+    $("configStatus").textContent = message;
+}
+
+async function loadConfig() {
+    try {
+        const response = await fetch("/assistant/api/config");
+        if (!response.ok) throw new Error("HTTP " + response.status);
+
+        const config = await response.json();
+        $("provider").value = config.provider;
+        $("model").value = config.model;
+        $("keyinfo").textContent = config.key_configured
+            ? "Gespeicherter Schlüssel: " + config.key_masked
+            : "Für diesen Provider ist noch kein Schlüssel gespeichert.";
+
+        setConfigStatus("Konfiguration geladen.");
+    } catch (error) {
+        setConfigStatus("Fehler beim Laden: " + error.message);
+    }
+}
+
+$("provider").addEventListener("change", () => {
+    const model = $("model").value;
+
+    if ($("provider").value === "gemini" && model.startsWith("gpt-")) {
+        $("model").value = "gemini-3.8-flash";
+    } else if ($("provider").value === "openai" && model.startsWith("gemini-")) {
+        $("model").value = "gpt-4.1-mini";
+    }
+
+    $("key").value = "";
+    $("key").placeholder = "Neuen Schlüssel eingeben oder leer lassen";
+    setConfigStatus("Provider gewechselt. Einstellungen noch nicht gespeichert.");
+});
+
+async function saveConfig() {
+    setConfigStatus("Speichere Einstellungen ...");
+
+    try {
+        const response = await fetch("/assistant/api/config", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({
+                provider: $("provider").value,
+                model: $("model").value,
+                api_key: $("key").value
+            })
+        });
+
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || response.status);
+
+        $("key").value = "";
+        await loadConfig();
+        setConfigStatus("Einstellungen erfolgreich gespeichert.");
+    } catch (error) {
+        setConfigStatus("Speichern fehlgeschlagen: " + error.message);
+    }
+}
+
+async function testConnection() {
+    setConfigStatus("Teste Verbindung ...");
+
+    try {
+        const response = await fetch("/assistant/api/test", {method: "POST"});
+        const result = await response.json();
+
+        if (result.status === "success" && result.answer) {
+            setConfigStatus("Verbindung erfolgreich!\nModell: " +
+                result.model + "\nAntwort: " + result.answer);
+        } else {
+            setConfigStatus("Verbindung fehlgeschlagen:\n" +
+                (result.message || "Keine Antwort vom Modell erhalten."));
+        }
+    } catch (error) {
+        setConfigStatus("Test fehlgeschlagen: " + error.message);
+    }
+}
+
+loadConfig();
+</script>
+</body>
+</html>
