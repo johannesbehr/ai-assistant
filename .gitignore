@@ -11,6 +11,12 @@ cache/
 logs/
 *.log
 
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+compile_commands.json
+
 # Python
 __pycache__/
 *.py[cod]
