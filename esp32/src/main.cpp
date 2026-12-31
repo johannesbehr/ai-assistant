@@ -1,10 +1,67 @@
 #include <Arduino.h>
+#include <math.h>
 
+#include "AudioKitHAL.h"
 #include "board_config.h"
 
 namespace {
-constexpr uint32_t STATUS_INTERVAL_MS = 5000;
-uint32_t lastStatusAt = 0;
+constexpr uint32_t TONE_FREQUENCY_HZ = 440;
+constexpr uint32_t SAMPLE_RATE_HZ = 44100;
+constexpr size_t FRAMES_PER_BUFFER = 256;
+constexpr int16_t TONE_AMPLITUDE = 4000; // deliberately quiet for the first test
+constexpr uint8_t CODEC_VOLUME_PERCENT = 20;
+constexpr uint32_t TONE_DURATION_MS = 500;
+constexpr uint32_t PAUSE_DURATION_MS = 1500;
+
+AudioKit audioKit;
+int16_t audioBuffer[FRAMES_PER_BUFFER * 2]; // stereo: left + right
+double phase = 0.0;
+
+bool initializeAudio() {
+    auto config = audioKit.defaultConfig(KitOutput);
+    config.sample_rate = AUDIO_HAL_44K_SAMPLES;
+    config.bits_per_sample = AUDIO_HAL_BIT_LENGTH_16BITS;
+    config.dac_output = AUDIO_HAL_DAC_OUTPUT_ALL;
+    config.sd_active = false; // SD is not needed for this test
+
+    Serial.println("Initializing ES8388 AudioKit...");
+    if (!audioKit.begin(config)) {
+        Serial.println("ERROR: AudioKit initialization failed.");
+        return false;
+    }
+
+    audioKit.setVolume(CODEC_VOLUME_PERCENT);
+    Serial.printf("Audio ready: %lu Hz, %u Hz test tone, volume %u%%\n",
+                  static_cast<unsigned long>(SAMPLE_RATE_HZ),
+                  TONE_FREQUENCY_HZ,
+                  CODEC_VOLUME_PERCENT);
+    return true;
+}
+
+void writeToneBuffer() {
+    constexpr double TWO_PI = 6.28318530717958647692;
+    const double phaseStep = TWO_PI * TONE_FREQUENCY_HZ / SAMPLE_RATE_HZ;
+
+    for (size_t frame = 0; frame < FRAMES_PER_BUFFER; ++frame) {
+        const int16_t sample = static_cast<int16_t>(sin(phase) * TONE_AMPLITUDE);
+        audioBuffer[frame * 2] = sample;
+        audioBuffer[frame * 2 + 1] = sample;
+
+        phase += phaseStep;
+        if (phase >= TWO_PI) {
+            phase -= TWO_PI;
+        }
+    }
+
+    audioKit.write(audioBuffer, sizeof(audioBuffer));
+}
+
+void playToneFor(uint32_t durationMs) {
+    const uint32_t startedAt = millis();
+    while (millis() - startedAt < durationMs) {
+        writeToneBuffer();
+    }
+}
 } // namespace
 
 void setup() {
@@ -13,25 +70,28 @@ void setup() {
 
     Serial.println();
     Serial.println("========================================");
-    Serial.println("AI Voice Assistant - ESP32 Firmware");
+    Serial.println("AI Voice Assistant - ESP32 Audio Test");
     Serial.printf("Board: %s\n", board_config::BOARD_NAME);
-    Serial.printf("Module: %s\n", board_config::MODULE_NAME);
-    Serial.printf("Chip model: %s\n", ESP.getChipModel());
-    Serial.printf("Chip revision: %u\n", ESP.getChipRevision());
-    Serial.printf("CPU frequency: %u MHz\n", ESP.getCpuFreqMHz());
-    Serial.println("Serial bring-up successful.");
-    Serial.println("Audio hardware is not initialized yet.");
+    Serial.printf("Codec: %s\n", board_config::CODEC_NAME);
+    Serial.printf("I2C: SDA=%d, SCL=%d\n",
+                  board_config::I2C_SDA, board_config::I2C_SCL);
+    Serial.printf("I2S: BCLK=%d, WS=%d, DOUT=%d, DIN=%d, MCLK=%d\n",
+                  board_config::I2S_BCLK, board_config::I2S_WS,
+                  board_config::I2S_DOUT, board_config::I2S_DIN,
+                  board_config::I2S_MCLK);
     Serial.println("========================================");
+
+    if (!initializeAudio()) {
+        Serial.println("Audio test halted. Check the serial log.");
+        while (true) {
+            delay(1000);
+        }
+    }
 }
 
 void loop() {
-    const uint32_t now = millis();
-
-    if (now - lastStatusAt >= STATUS_INTERVAL_MS) {
-        lastStatusAt = now;
-        Serial.printf("ESP32 alive - uptime: %lu s\n",
-                      static_cast<unsigned long>(now / 1000));
-    }
-
-    delay(10);
+    Serial.println("Playing 440 Hz test tone...");
+    playToneFor(TONE_DURATION_MS);
+    Serial.println("Pause.");
+    delay(PAUSE_DURATION_MS);
 }
