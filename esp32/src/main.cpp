@@ -18,7 +18,7 @@ int16_t audioBuffer[FRAMES_PER_BUFFER * 2]; // stereo: left + right
 double phase = 0.0;
 
 bool initializeAudio() {
-    auto config = audioKit.defaultConfig(KitOutput);
+    auto config = audioKit.defaultConfig(AudioOutput);
     config.sample_rate = AUDIO_HAL_44K_SAMPLES;
     config.bits_per_sample = AUDIO_HAL_BIT_LENGTH_16BITS;
     config.dac_output = AUDIO_HAL_DAC_OUTPUT_ALL;
