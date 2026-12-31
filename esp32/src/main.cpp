@@ -39,8 +39,8 @@ bool initializeAudio() {
 }
 
 void writeToneBuffer() {
-    constexpr double TWO_PI = 6.28318530717958647692;
-    const double phaseStep = TWO_PI * TONE_FREQUENCY_HZ / SAMPLE_RATE_HZ;
+    constexpr double FULL_CIRCLE = 6.28318530717958647692;
+    const double phaseStep = FULL_CIRCLE * TONE_FREQUENCY_HZ / SAMPLE_RATE_HZ;
 
     for (size_t frame = 0; frame < FRAMES_PER_BUFFER; ++frame) {
         const int16_t sample = static_cast<int16_t>(sin(phase) * TONE_AMPLITUDE);
@@ -48,8 +48,8 @@ void writeToneBuffer() {
         audioBuffer[frame * 2 + 1] = sample;
 
         phase += phaseStep;
-        if (phase >= TWO_PI) {
-            phase -= TWO_PI;
+        if (phase >= FULL_CIRCLE) {
+            phase -= FULL_CIRCLE;
         }
     }
 
