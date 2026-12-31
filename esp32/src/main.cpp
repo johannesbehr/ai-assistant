@@ -8,21 +8,22 @@ namespace {
 constexpr uint32_t TONE_FREQUENCY_HZ = 440;
 constexpr uint32_t SAMPLE_RATE_HZ = 44100;
 constexpr size_t FRAMES_PER_BUFFER = 256;
-constexpr int16_t TONE_AMPLITUDE = 4000; // deliberately quiet for the first test
-constexpr uint8_t CODEC_VOLUME_PERCENT = 20;
-constexpr uint32_t TONE_DURATION_MS = 500;
-constexpr uint32_t PAUSE_DURATION_MS = 1500;
+constexpr int16_t TONE_AMPLITUDE = 10000;
+constexpr uint8_t CODEC_VOLUME_PERCENT = 50;
+constexpr uint32_t TONE_DURATION_MS = 700;
+constexpr uint32_t PAUSE_DURATION_MS = 1300;
 
 AudioKit audioKit;
 int16_t audioBuffer[FRAMES_PER_BUFFER * 2]; // stereo: left + right
 double phase = 0.0;
+bool writeStatusReported = false;
 
 bool initializeAudio() {
     auto config = audioKit.defaultConfig(AudioOutput);
     config.sample_rate = AUDIO_HAL_44K_SAMPLES;
     config.bits_per_sample = AUDIO_HAL_BIT_LENGTH_16BITS;
     config.dac_output = AUDIO_HAL_DAC_OUTPUT_ALL;
-    config.sd_active = false; // SD is not needed for this test
+    config.sd_active = false;
 
     Serial.println("Initializing ES8388 AudioKit...");
     if (!audioKit.begin(config)) {
@@ -30,7 +31,21 @@ bool initializeAudio() {
         return false;
     }
 
-    audioKit.setVolume(CODEC_VOLUME_PERCENT);
+    // The AudioKit HAL writes the PA enable level, but does not always
+    // configure the GPIO as an output when headphone detection is disabled.
+    // Configure the board's known PA pin explicitly and enable the amplifier.
+    pinMode(board_config::AUDIO_AMP_ENABLE, OUTPUT);
+    digitalWrite(board_config::AUDIO_AMP_ENABLE, HIGH);
+    audioKit.setSpeakerActive(true);
+
+    const int driverPaPin = audioKit.pinPaEnable();
+    Serial.printf("Amplifier: GPIO%d forced HIGH; AudioKit driver reports GPIO%d\n",
+                  board_config::AUDIO_AMP_ENABLE, driverPaPin);
+
+    if (!audioKit.setVolume(CODEC_VOLUME_PERCENT)) {
+        Serial.println("WARNING: Codec volume setting failed.");
+    }
+
     Serial.printf("Audio ready: %lu Hz, %u Hz test tone, volume %u%%\n",
                   static_cast<unsigned long>(SAMPLE_RATE_HZ),
                   TONE_FREQUENCY_HZ,
@@ -53,7 +68,17 @@ void writeToneBuffer() {
         }
     }
 
-    audioKit.write(audioBuffer, sizeof(audioBuffer));
+    const size_t bytesWritten = audioKit.write(audioBuffer, sizeof(audioBuffer));
+    if (!writeStatusReported) {
+        Serial.printf("I2S: wrote %u of %u bytes\n",
+                      static_cast<unsigned>(bytesWritten),
+                      static_cast<unsigned>(sizeof(audioBuffer)));
+        writeStatusReported = true;
+    } else if (bytesWritten != sizeof(audioBuffer)) {
+        Serial.printf("WARNING: I2S wrote only %u of %u bytes\n",
+                      static_cast<unsigned>(bytesWritten),
+                      static_cast<unsigned>(sizeof(audioBuffer)));
+    }
 }
 
 void playToneFor(uint32_t durationMs) {
