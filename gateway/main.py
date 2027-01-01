@@ -5,13 +5,15 @@ import uuid
 import base64
 import hmac
 import tempfile
+import threading
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, UploadFile, HTTPException, Depends, Form
+from fastapi import FastAPI, UploadFile, HTTPException, Depends, Form, BackgroundTasks
 from fastapi.responses import Response, FileResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
@@ -149,6 +151,105 @@ def execute_tool(name, arguments):
 sessions = {}
 security = HTTPBasic()
 
+# Asynchronous voice jobs live on the gateway. The ESP32 only receives a job ID
+# and a sequence of short audio cues; conversation state and all AI/tool logic
+# remain on the server.
+WAIT_AUDIO_DIR = Path("/data/wait-sounds")
+JOB_TTL_SECONDS = int(os.getenv("VOICE_JOB_TTL_SECONDS", "900"))
+MAX_VOICE_JOBS = int(os.getenv("MAX_VOICE_JOBS", "32"))
+voice_jobs = {}
+voice_jobs_lock = threading.Lock()
+WAIT_SOUND_TEXTS = {
+    "thinking": "Gute Frage, lass mich kurz überlegen.",
+    "searching": "Ich suche gerade nach einer Antwort.",
+    "checking": "Ich prüfe das kurz.",
+    "still_working": "Einen Moment noch."
+}
+
+
+def add_wait_event(job_id, name):
+    with voice_jobs_lock:
+        job = voice_jobs.get(job_id)
+        if not job or job["status"] != "processing":
+            return
+        if any(event["name"] == name for event in job["wait_sounds"]):
+            return
+        job["wait_sounds"].append({
+            "sequence": len(job["wait_sounds"]) + 1,
+            "name": name,
+            "url": f"/voice/wait-sounds/{name}"
+        })
+
+
+def ensure_wait_sounds():
+    WAIT_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    for name, phrase in WAIT_SOUND_TEXTS.items():
+        target = WAIT_AUDIO_DIR / f"{name}.wav"
+        if target.exists() and target.stat().st_size > 44:
+            continue
+        try:
+            audio = synthesize(phrase)
+            temp = target.with_suffix(".wav.tmp")
+            temp.write_bytes(audio)
+            temp.replace(target)
+            print(f"WAIT-AUDIO: generated {name}", flush=True)
+        except Exception as error:
+            print(f"WAIT-AUDIO: generation of {name} failed: {error}", flush=True)
+
+
+def cleanup_voice_jobs():
+    cutoff = time.time() - JOB_TTL_SECONDS
+    with voice_jobs_lock:
+        expired = [key for key, job in voice_jobs.items()
+                   if job["created_at"] < cutoff and job["status"] != "processing"]
+        for key in expired:
+            voice_jobs.pop(key, None)
+        while len(voice_jobs) > MAX_VOICE_JOBS:
+            oldest = next((key for key, job in voice_jobs.items()
+                           if job["status"] != "processing"), None)
+            if oldest is None:
+                break
+            voice_jobs.pop(oldest, None)
+
+
+def process_voice_job(job_id, audio_data, filename, content_type, session_id):
+    try:
+        with httpx.Client(timeout=180) as http:
+            stt = http.post(
+                f"{WHISPER_URL}/transcribe",
+                files={"file": (filename, audio_data, content_type or "audio/wav")},
+                data={"language": "de"}
+            )
+        if stt.status_code != 200:
+            raise RuntimeError("Fehler beim Sprachdienst Whisper")
+        transcript = stt.json().get("text", "").strip()
+        if not transcript:
+            raise RuntimeError("Whisper hat keinen Text erkannt")
+
+        add_wait_event(job_id, "thinking")
+        answer = ask_ai(
+            transcript, session_id,
+            on_tool_call=lambda names: add_wait_event(
+                job_id, "searching" if any(n in ("get_news", "get_weather") for n in names)
+                else "checking"
+            )
+        )
+        output_audio = synthesize(answer)
+        with voice_jobs_lock:
+            job = voice_jobs.get(job_id)
+            if job:
+                job.update(status="completed", transcript=transcript,
+                           answer=answer, audio=output_audio,
+                           session_id=session_id, completed_at=time.time())
+    except Exception as error:
+        print(f"VOICE-JOB {job_id}: {type(error).__name__}: {error}", flush=True)
+        with voice_jobs_lock:
+            job = voice_jobs.get(job_id)
+            if job:
+                job.update(status="failed", error=str(error)[:500],
+                           completed_at=time.time())
+
+
 
 def initial_config():
     return {
@@ -222,7 +323,7 @@ def get_client(config):
     raise HTTPException(status_code=400, detail="Unbekannter Provider")
 
 
-def ask_ai(text, session_id):
+def ask_ai(text, session_id, on_tool_call=None):
     config = read_config()
     history = sessions.setdefault(session_id, [{"role": "system", "content": SYSTEM_PROMPT}])
     now = datetime.now(LOCAL_TIMEZONE)
@@ -255,11 +356,17 @@ def ask_ai(text, session_id):
                     history[:] = [history[0]] + recent
                 return answer
 
+            tool_names = [call.function.name for call in message.tool_calls]
             print(
                 f"TOOL-DEBUG: Modell={config.get('model')} "
-                f"tool_calls={[call.function.name for call in message.tool_calls]}",
+                f"tool_calls={tool_names}",
                 flush=True
             )
+            if on_tool_call:
+                try:
+                    on_tool_call(tool_names)
+                except Exception as callback_error:
+                    print(f"VOICE-JOB callback failed: {callback_error}", flush=True)
             history.append(message.model_dump(exclude_none=True))
             for call in message.tool_calls:
                 try:
@@ -482,3 +589,88 @@ async def voice(
         raise
     except Exception as error:
         raise HTTPException(status_code=500, detail=f"Fehler im Sprachassistenten: {str(error)}")
+
+
+
+@app.post("/voice/jobs")
+async def create_voice_job(
+    file: UploadFile,
+    background_tasks: BackgroundTasks,
+    session_id: str | None = Form(default=None),
+    _: str = Depends(admin_auth)
+):
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Keine Audiodatei angegeben")
+    audio_data = await file.read()
+    if not audio_data:
+        raise HTTPException(status_code=400, detail="Audiodatei ist leer")
+    if len(audio_data) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Audiodatei ist zu groß")
+
+    cleanup_voice_jobs()
+    job_id = str(uuid.uuid4())
+    session_id = session_id or str(uuid.uuid4())
+    with voice_jobs_lock:
+        if len(voice_jobs) >= MAX_VOICE_JOBS:
+            raise HTTPException(status_code=503, detail="Zu viele laufende Sprachaufträge")
+        voice_jobs[job_id] = {
+            "status": "processing", "created_at": time.time(),
+            "session_id": session_id, "wait_sounds": [
+                {"sequence": 1, "name": "thinking", "url": "/voice/wait-sounds/thinking"}
+            ]
+        }
+
+    background_tasks.add_task(
+        process_voice_job, job_id, audio_data, file.filename,
+        file.content_type or "audio/wav", session_id
+    )
+    return {"job_id": job_id, "session_id": session_id, "status": "processing",
+            "wait_sounds": voice_jobs[job_id]["wait_sounds"]}
+
+
+@app.get("/voice/jobs/{job_id}")
+def get_voice_job(job_id: str, after: int = 0, _: str = Depends(admin_auth)):
+    with voice_jobs_lock:
+        job = voice_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Sprachauftrag nicht gefunden oder abgelaufen")
+        events = [event for event in job["wait_sounds"] if event["sequence"] > after]
+        return {"job_id": job_id, "status": job["status"],
+                "wait_sounds": events, "last_sequence": len(job["wait_sounds"]),
+                "error": job.get("error")}
+
+
+@app.get("/voice/jobs/{job_id}/result")
+def get_voice_job_result(job_id: str, _: str = Depends(admin_auth)):
+    with voice_jobs_lock:
+        job = voice_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Sprachauftrag nicht gefunden oder abgelaufen")
+        if job["status"] == "processing":
+            raise HTTPException(status_code=409, detail="Antwort wird noch verarbeitet")
+        if job["status"] == "failed":
+            raise HTTPException(status_code=502, detail=job.get("error", "Sprachauftrag fehlgeschlagen"))
+        audio = job["audio"]
+        headers = {
+            "X-Session-ID": job["session_id"],
+            "X-Transcript": " ".join(job["transcript"].split())[:500].encode("latin-1", "replace").decode("latin-1"),
+            "X-Assistant-Reply": " ".join(job["answer"].split())[:500].encode("latin-1", "replace").decode("latin-1")
+        }
+    return Response(content=audio, media_type="audio/wav", headers=headers)
+
+
+@app.get("/voice/wait-sounds/{name}")
+def get_wait_sound(name: str, _: str = Depends(admin_auth)):
+    if name not in WAIT_SOUND_TEXTS:
+        raise HTTPException(status_code=404, detail="Unbekannter Warteklang")
+    path = WAIT_AUDIO_DIR / f"{name}.wav"
+    if not path.exists():
+        raise HTTPException(status_code=503, detail="Warteklang wird noch erzeugt")
+    return FileResponse(path, media_type="audio/wav", filename=f"{name}.wav")
+
+
+@app.on_event("startup")
+def startup_wait_audio():
+    # Generate missing prompts once and persist them on the gateway's /data volume.
+    import threading as _threading
+    _threading.Thread(target=ensure_wait_sounds, daemon=True).start()
