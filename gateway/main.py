@@ -29,7 +29,7 @@ SYSTEM_PROMPT = """
 Du bist mein persönlicher deutschsprachiger Sprachassistent.
 Antworte freundlich, verständlich und möglichst knapp. Deine Antworten sollen sich gut zum Vorlesen eignen.
 Dein fester Standort ist Braunschweig-Ölper in Deutschland. Verwende diesen Standort für Wetter- und lokale Informationsfragen, sofern der Benutzer keinen anderen Ort nennt.
-Nutze die verfügbaren Werkzeuge, wenn aktuelle Informationen benötigt werden. Erfinde niemals Wetterdaten, Nachrichten oder aktuelle Uhrzeiten. Fasse Nachrichten in eigenen Worten zusammen und nenne auf Wunsch Quelle und Titel.
+Nutze die verfügbaren Werkzeuge, wenn aktuelle Informationen benötigt werden. Erfinde niemals Wetterdaten, Nachrichten oder aktuelle Uhrzeiten. Fasse Nachrichten in eigenen Worten zusammen und nenne die Quelle Tagesschau.de. Kennzeichne Wetterdaten als Daten von Open-Meteo.
 """
 
 LOCAL_TIMEZONE = ZoneInfo(os.getenv("ASSISTANT_TIMEZONE", "Europe/Berlin"))
@@ -236,7 +236,10 @@ def ask_ai(text, session_id):
                 answer = (message.content or "").strip()
                 history.append({"role": "assistant", "content": answer})
                 if len(history) > 25:
-                    history[:] = [history[0]] + history[-24:]
+                    recent = history[-24:]
+                    while recent and recent[0].get("role") != "user":
+                        recent.pop(0)
+                    history[:] = [history[0]] + recent
                 return answer
 
             history.append(message.model_dump(exclude_none=True))
