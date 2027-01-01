@@ -226,14 +226,15 @@ def add_wait_event(job_id, name=None):
         job = voice_jobs.get(job_id)
         if not job or job["status"] != "processing":
             return
-        if any(event["name"] == name for event in job["wait_sounds"]):
-            return
+        used = {event["name"] for event in job["wait_sounds"]}
+        name = name or choose_wait_sound(used)
+        if name in used:
+            name = choose_wait_sound(used)
         job["wait_sounds"].append({
             "sequence": len(job["wait_sounds"]) + 1,
             "name": name,
             "url": f"/voice/wait-sounds/{name}"
         })
-
 
 def ensure_wait_sounds():
     WAIT_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
