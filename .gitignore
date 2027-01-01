@@ -38,3 +38,6 @@ Thumbs.db
 *.swp
 
 /piper/voices/
+
+# ESP32 local Wi-Fi credentials
+/esp32/src/secrets.h
