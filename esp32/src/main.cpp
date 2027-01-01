@@ -500,6 +500,16 @@ bool playRecordingOpusTest() {
         }
         if (!ok) break;
         position += validSamples;
+
+        // Opus processing runs in the Arduino loop task. Yield regularly so
+        // the ESP32 scheduler and watchdog can service the other system tasks.
+        if ((framesEncoded % 4) == 0) {
+            Serial.printf("OPUS_LOOPBACK_PROGRESS frames=%u/%u\\n",
+                          static_cast<unsigned>(framesEncoded),
+                          static_cast<unsigned>((recordedSamples + OPUS_FRAME_SAMPLES - 1) /
+                                                OPUS_FRAME_SAMPLES));
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 
     setLeds(false, false);
