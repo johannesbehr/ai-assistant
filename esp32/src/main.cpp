@@ -88,6 +88,13 @@ void recordWhilePressed() {
         }
     }
 
+    if (recordedSamples >= MAX_RECORDING_SAMPLES) {
+        Serial.println("Maximum recording length reached; release REC.");
+        while (digitalRead(recPin) == LOW) {
+            delay(10);
+        }
+    }
+
     hasRecording = recordedSamples > 0;
     Serial.printf("Recording finished: %u samples (%.2f seconds)%s\n",
                   static_cast<unsigned>(recordedSamples),
