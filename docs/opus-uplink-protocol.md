@@ -1,6 +1,6 @@
 # Opus uplink protocol (ESP32 to gateway)
 
-Status: gateway receiver implemented; ESP32 sender is the next implementation step.
+Status: gateway receiver and an ESP32 Opus upload test path are implemented. The current firmware encodes after recording; encoding and transmission during capture are the next step.
 
 ## Transport
 
@@ -29,7 +29,7 @@ Audio format:
 
 ## Gateway behaviour
 
-The gateway decodes packets incrementally as request bytes arrive, creates a temporary in-memory WAV representation after the final packet, and hands it to the existing asynchronous voice-job pipeline. Existing WAV endpoints and job polling remain unchanged.
+The gateway decodes packets incrementally as request bytes arrive, creates a temporary in-memory WAV representation after the final packet, and hands it to the existing asynchronous voice-job pipeline. The current ESP32 test path first encodes the completed recording into a PSRAM buffer and then POSTs that buffer. It validates framing, transport, decoding, and the existing job pipeline, but does not yet overlap capture with network transmission. Existing WAV endpoints and job polling remain unchanged.
 
 Malformed, incomplete, empty, overlong, or unsupported-duration streams are rejected with HTTP 400 or 413.
 
