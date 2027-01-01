@@ -1,4 +1,6 @@
 #include <Arduino.h>
+#include <esp_heap_caps.h>
+#include <esp32-hal-psram.h>
 
 #include "AudioKitHAL.h"
 #include "board_config.h"
@@ -23,7 +25,7 @@ constexpr uint8_t KEY_VOLUME_DOWN = 18; // KEY5
 constexpr uint8_t KEY_VOLUME_UP = 5;    // KEY6
 
 AudioKit audioKit;
-int16_t recording[MAX_RECORDING_SAMPLES];
+int16_t* recording = nullptr; // Allocated in external PSRAM
 int16_t inputBuffer[I2S_BUFFER_SAMPLES];
 int16_t outputBuffer[I2S_BUFFER_SAMPLES];
 size_t recordedSamples = 0;
@@ -37,6 +39,28 @@ bool initializeAudio() {
     config.adc_input = AUDIO_HAL_ADC_INPUT_LINE1;
     config.dac_output = AUDIO_HAL_DAC_OUTPUT_ALL;
     config.sd_active = false;
+
+    Serial.println("Checking external PSRAM...");
+    if (!psramFound()) {
+        Serial.println("ERROR: No PSRAM detected. Check the module and PlatformIO configuration.");
+        return false;
+    }
+
+    const size_t recordingBytes = MAX_RECORDING_SAMPLES * sizeof(int16_t);
+    recording = static_cast<int16_t*>(
+        heap_caps_malloc(recordingBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (recording == nullptr) {
+        Serial.printf("ERROR: Could not allocate %u bytes in PSRAM. Free PSRAM: %u bytes\\n",
+                      static_cast<unsigned>(recordingBytes),
+                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+        return false;
+    }
+
+    Serial.printf("PSRAM detected: %u bytes total, %u bytes free\\n",
+                  static_cast<unsigned>(ESP.getPsramSize()),
+                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+    Serial.printf("Recording buffer: %u bytes allocated in PSRAM\\n",
+                  static_cast<unsigned>(recordingBytes));
 
     Serial.println("Initializing ES8388 for microphone + speaker...");
     if (!audioKit.begin(config)) {
