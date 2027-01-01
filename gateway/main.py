@@ -258,7 +258,10 @@ def ask_ai(text, session_id):
         answer = (result.choices[0].message.content or "").strip()
         history.append({"role": "assistant", "content": answer})
         if len(history) > 25:
-            history[:] = [history[0]] + history[-24:]
+            recent = history[-24:]
+            while recent and recent[0].get("role") != "user":
+                recent.pop(0)
+            history[:] = [history[0]] + recent
         return answer
 
     except Exception as error:
