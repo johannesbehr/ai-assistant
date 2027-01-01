@@ -695,7 +695,14 @@ def get_wait_sound(name: str, _: str = Depends(admin_auth)):
         raise HTTPException(status_code=404, detail="Unbekannter Warteklang")
     path = WAIT_AUDIO_DIR / f"{name}.wav"
     if not path.exists():
-        raise HTTPException(status_code=503, detail="Warteklang wird noch erzeugt")
+        # Lazy fallback covers the short startup window before background
+        # pre-generation has completed.
+        try:
+            WAIT_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+            audio = synthesize(WAIT_SOUND_TEXTS[name])
+            path.write_bytes(audio)
+        except Exception as error:
+            raise HTTPException(status_code=503, detail=f"Warteklang nicht verfügbar: {error}")
     return FileResponse(path, media_type="audio/wav", filename=f"{name}.wav")
 
 
