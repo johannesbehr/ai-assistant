@@ -789,6 +789,68 @@ bool encodeRecordingToOpusStream(uint8_t*& body, size_t& bodyBytes) {
     return opusEncodeTaskContext.ok;
 }
 
+struct OpusUploadTaskContext {
+    const uint8_t* body = nullptr;
+    size_t bodyBytes = 0;
+    int status = HTTPC_ERROR_CONNECTION_REFUSED;
+    String response;
+    volatile bool done = false;
+};
+
+OpusUploadTaskContext opusUploadTaskContext;
+
+void opusUploadWorkerTask(void* parameter) {
+    auto* context = static_cast<OpusUploadTaskContext*>(parameter);
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+
+    String uploadUrl = String(ASSISTANT_BASE_URL) + "/voice/opus-stream";
+    if (conversationSessionId.length() > 0) {
+        uploadUrl += "?session_id=" + conversationSessionId;
+    }
+
+    int status = HTTPC_ERROR_CONNECTION_REFUSED;
+    String response;
+    if (http.begin(client, uploadUrl)) {
+        http.setTimeout(API_TIMEOUT_MS);
+        http.addHeader("Authorization", makeAuthorizationHeader());
+        http.addHeader("Content-Type", "application/octet-stream");
+        status = http.POST(context->body, context->bodyBytes);
+        if (status > 0) response = http.getString();
+        http.end();
+    }
+
+    context->status = status;
+    context->response = response;
+    context->done = true;
+    vTaskDelete(nullptr);
+}
+
+bool postOpusUploadInTask(const uint8_t* body, size_t bodyBytes,
+                          int& status, String& response) {
+    opusUploadTaskContext.body = body;
+    opusUploadTaskContext.bodyBytes = bodyBytes;
+    opusUploadTaskContext.status = HTTPC_ERROR_CONNECTION_REFUSED;
+    opusUploadTaskContext.response = String();
+    opusUploadTaskContext.done = false;
+
+    Serial.println("Starting HTTPS upload task on core 0 (stack=32768)...");
+    const BaseType_t result = xTaskCreatePinnedToCore(
+        opusUploadWorkerTask, "opusUpload", 32768,
+        &opusUploadTaskContext, 2, nullptr, 0);
+    if (result != pdPASS) {
+        Serial.println("ERROR: Could not start HTTPS upload task.");
+        return false;
+    }
+
+    while (!opusUploadTaskContext.done) delay(10);
+    status = opusUploadTaskContext.status;
+    response = opusUploadTaskContext.response;
+    Serial.printf("OPUS_UPLOAD_TASK_DONE status=%d\\n", status);
+    return true;
+}
+
 bool uploadRecordingAndPlayReply() {
     if (!hasRecording || recordedSamples == 0) return false;
 
@@ -803,51 +865,43 @@ bool uploadRecordingAndPlayReply() {
     size_t bodyBytes = 0;
     if (!encodeRecordingToOpusStream(body, bodyBytes)) return false;
 
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    String uploadUrl = String(ASSISTANT_BASE_URL) + "/voice/opus-stream";
-    if (conversationSessionId.length() > 0) uploadUrl += "?session_id=" + conversationSessionId;
-    if (!http.begin(client, uploadUrl)) {
-        heap_caps_free(body);
-        return false;
-    }
-    http.setTimeout(API_TIMEOUT_MS);
-    http.addHeader("Authorization", makeAuthorizationHeader());
-    http.addHeader("Content-Type", "application/octet-stream");
     setLeds(true, true);
-    Serial.printf("Uploading %.2f seconds as Opus...\n", static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
+    Serial.printf("Uploading %.2f seconds as Opus...\\n",
+                  static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
 
-    // Check for earlier memory corruption before entering the TLS/HTTP stack.
-    Serial.printf("UPLOAD_DIAG body=%p bytes=%u internal_free=%u psram_free=%u loop_stack_hwm=%u\n",
+    Serial.printf("UPLOAD_DIAG body=%p bytes=%u internal_free=%u psram_free=%u loop_stack_hwm=%u\\n",
                   body,
                   static_cast<unsigned>(bodyBytes),
                   static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                   static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
                   static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
     const bool heapIntact = heap_caps_check_integrity_all(true);
-    Serial.printf("UPLOAD_DIAG_HEAP_%s\n", heapIntact ? "OK" : "CORRUPT");
+    Serial.printf("UPLOAD_DIAG_HEAP_%s\\n", heapIntact ? "OK" : "CORRUPT");
     if (!heapIntact) {
         heap_caps_free(body);
-        http.end();
         setLeds(false, false);
         return false;
     }
 
     const uint32_t uploadStartedAt = millis();
-    Serial.printf("[T+%lu ms] OPUS_UPLOAD_START bytes=%u\n", static_cast<unsigned long>(uploadStartedAt), static_cast<unsigned>(bodyBytes));
-    const int status = http.POST(body, bodyBytes);
+    Serial.printf("[T+%lu ms] OPUS_UPLOAD_START bytes=%u\\n",
+                  static_cast<unsigned long>(uploadStartedAt),
+                  static_cast<unsigned>(bodyBytes));
+    int status = HTTPC_ERROR_CONNECTION_REFUSED;
+    String response;
+    const bool taskStarted = postOpusUploadInTask(body, bodyBytes, status, response);
     logTick("UPLOAD_POST_COMPLETE", uploadStartedAt);
     heap_caps_free(body);
-    if (status != HTTP_CODE_OK && status != HTTP_CODE_ACCEPTED) {
-        Serial.printf("Voice job start failed: HTTP %d\n", status);
-        if (status > 0) Serial.println(http.getString());
-        http.end();
+    if (!taskStarted) {
         setLeds(false, false);
         return false;
     }
-    const String response = http.getString();
-    http.end();
+    if (status != HTTP_CODE_OK && status != HTTP_CODE_ACCEPTED) {
+        Serial.printf("Voice job start failed: HTTP %d\\n", status);
+        if (status > 0) Serial.println(response);
+        setLeds(false, false);
+        return false;
+    }
 
     JsonDocument startDoc;
     if (deserializeJson(startDoc, response)) {
