@@ -867,17 +867,19 @@ bool uploadRecordingAndPlayReply() {
     if (!encodeRecordingToOpusStream(body, bodyBytes)) return false;
 
     setLeds(true, true);
-    Serial.printf("Uploading %.2f seconds as Opus...\\n",
+    Serial.printf("Uploading %.2f seconds as Opus...\n",
                   static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
 
-    Serial.printf("UPLOAD_DIAG body=%p bytes=%u internal_free=%u psram_free=%u loop_stack_hwm=%u\\n",
+    Serial.printf("UPLOAD_DIAG body=%p bytes=%u internal_free=%u internal_largest=%u internal_min=%u psram_free=%u loop_stack_hwm=%u\n",
                   body,
                   static_cast<unsigned>(bodyBytes),
                   static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                  static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
                   static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
                   static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
     const bool heapIntact = heap_caps_check_integrity_all(true);
-    Serial.printf("UPLOAD_DIAG_HEAP_%s\\n", heapIntact ? "OK" : "CORRUPT");
+    Serial.printf("UPLOAD_DIAG_HEAP_%s\n", heapIntact ? "OK" : "CORRUPT");
     if (!heapIntact) {
         heap_caps_free(body);
         setLeds(false, false);
@@ -885,7 +887,7 @@ bool uploadRecordingAndPlayReply() {
     }
 
     const uint32_t uploadStartedAt = millis();
-    Serial.printf("[T+%lu ms] OPUS_UPLOAD_START bytes=%u\\n",
+    Serial.printf("[T+%lu ms] OPUS_UPLOAD_START bytes=%u\n",
                   static_cast<unsigned long>(uploadStartedAt),
                   static_cast<unsigned>(bodyBytes));
     int status = HTTPC_ERROR_CONNECTION_REFUSED;
@@ -898,7 +900,7 @@ bool uploadRecordingAndPlayReply() {
         return false;
     }
     if (status != HTTP_CODE_OK && status != HTTP_CODE_ACCEPTED) {
-        Serial.printf("Voice job start failed: HTTP %d\\n", status);
+        Serial.printf("Voice job start failed: HTTP %d\n", status);
         if (status > 0) Serial.println(response);
         setLeds(false, false);
         return false;
@@ -922,57 +924,82 @@ bool uploadRecordingAndPlayReply() {
                   static_cast<unsigned long>(millis()), jobId.c_str());
 
     uint32_t lastSequence = 0;
-    bool firstWaitPlayed = false;
     const uint32_t jobStarted = millis();
     String jobStatus = "processing";
     while (jobStatus == "processing" &&
            static_cast<uint32_t>(millis() - jobStarted) < JOB_MAX_WAIT_MS) {
-        WiFiClientSecure pollClient;
-        pollClient.setInsecure();
-        HTTPClient poll;
-        const String pollUrl = String(ASSISTANT_BASE_URL) +
-            "/voice/jobs/" + jobId + "?after=" + String(lastSequence);
-        if (!poll.begin(pollClient, pollUrl)) {
-            delay(JOB_POLL_INTERVAL_MS);
-            continue;
-        }
-        poll.setTimeout(15000);
-        poll.addHeader("Authorization", makeAuthorizationHeader());
-        const uint32_t pollStartedAt = millis();
-        const int pollStatus = poll.GET();
-        Serial.printf("[T+%lu ms] JOB_POLL status=%d latency=%lu ms\n",
-                      static_cast<unsigned long>(millis()), pollStatus,
-                      static_cast<unsigned long>(millis() - pollStartedAt));
-        if (pollStatus == HTTP_CODE_OK) {
-            const String statusJson = poll.getString();
-            JsonDocument statusDoc;
-            if (!deserializeJson(statusDoc, statusJson)) {
-                jobStatus = statusDoc["status"] | "processing";
-                JsonArray events = statusDoc["wait_sounds"].as<JsonArray>();
-                for (JsonObject event : events) {
-                    const uint32_t sequence = event["sequence"] | 0;
-                    const String name = event["name"] | "";
-                    if (sequence > lastSequence && !name.isEmpty()) {
-                        lastSequence = sequence;
-                        Serial.printf("[T+%lu ms] WAIT_CUE_EVENT seq=%lu name=%s\n",
-                                      static_cast<unsigned long>(millis()),
-                                      static_cast<unsigned long>(sequence), name.c_str());
-                        uint8_t* waitData = nullptr;
-                        size_t waitLength = 0;
-                        if (downloadAudioBuffer(String("/voice/wait-sounds/") + name,
-                                                waitData, waitLength)) {
-                            if (!queueAudio(waitData, waitLength, false)) {
-                                heap_caps_free(waitData);
+        String waitCueNames[4];
+        size_t waitCueCount = 0;
+
+        Serial.printf("TLS_DIAG_BEFORE_POLL internal_free=%u internal_largest=%u internal_min=%u\n",
+                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                      static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                      static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)));
+
+        {
+            WiFiClientSecure pollClient;
+            pollClient.setInsecure();
+            HTTPClient poll;
+            const String pollUrl = String(ASSISTANT_BASE_URL) +
+                "/voice/jobs/" + jobId + "?after=" + String(lastSequence);
+            if (!poll.begin(pollClient, pollUrl)) {
+                Serial.println("JOB_POLL_BEGIN_FAILED");
+                delay(JOB_POLL_INTERVAL_MS);
+                continue;
+            }
+            poll.setTimeout(15000);
+            poll.addHeader("Authorization", makeAuthorizationHeader());
+            const uint32_t pollStartedAt = millis();
+            const int pollStatus = poll.GET();
+            Serial.printf("[T+%lu ms] JOB_POLL status=%d latency=%lu ms\n",
+                          static_cast<unsigned long>(millis()), pollStatus,
+                          static_cast<unsigned long>(millis() - pollStartedAt));
+            if (pollStatus == HTTP_CODE_OK) {
+                const String statusJson = poll.getString();
+                JsonDocument statusDoc;
+                if (!deserializeJson(statusDoc, statusJson)) {
+                    jobStatus = statusDoc["status"] | "processing";
+                    JsonArray events = statusDoc["wait_sounds"].as<JsonArray>();
+                    for (JsonObject event : events) {
+                        const uint32_t sequence = event["sequence"] | 0;
+                        const String name = event["name"] | "";
+                        if (sequence > lastSequence && !name.isEmpty()) {
+                            lastSequence = sequence;
+                            if (waitCueCount < 4) {
+                                waitCueNames[waitCueCount++] = name;
+                            } else {
+                                Serial.println("WARNING: More than four wait cues in one poll; extras skipped.");
                             }
                         }
-                        firstWaitPlayed = true;
                     }
                 }
+            } else {
+                Serial.printf("Job poll HTTP %d\n", pollStatus);
             }
-        } else {
-            Serial.printf("Job poll HTTP %d\n", pollStatus);
+            poll.end();
+        } // Ensure the poll TLS client is destroyed before opening another HTTPS connection.
+
+        Serial.printf("TLS_DIAG_AFTER_POLL internal_free=%u internal_largest=%u internal_min=%u\n",
+                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                      static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                      static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)));
+
+        // Download wait cues only after poll.end() has closed the first TLS connection.
+        for (size_t i = 0; i < waitCueCount; ++i) {
+            const String& name = waitCueNames[i];
+            Serial.printf("[T+%lu ms] WAIT_CUE_EVENT seq=%lu name=%s\n",
+                          static_cast<unsigned long>(millis()),
+                          static_cast<unsigned long>(lastSequence), name.c_str());
+            uint8_t* waitData = nullptr;
+            size_t waitLength = 0;
+            if (downloadAudioBuffer(String("/voice/wait-sounds/") + name,
+                                    waitData, waitLength)) {
+                if (!queueAudio(waitData, waitLength, false)) {
+                    heap_caps_free(waitData);
+                }
+            }
         }
-        poll.end();
+
         if (jobStatus == "processing") delay(JOB_POLL_INTERVAL_MS);
     }
 
