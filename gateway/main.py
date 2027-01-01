@@ -1,5 +1,6 @@
 import os
 import json
+import random
 import re
 import uuid
 import base64
@@ -160,14 +161,67 @@ MAX_VOICE_JOBS = int(os.getenv("MAX_VOICE_JOBS", "32"))
 voice_jobs = {}
 voice_jobs_lock = threading.Lock()
 WAIT_SOUND_TEXTS = {
-    "thinking": "Gute Frage, lass mich kurz überlegen.",
-    "searching": "Ich suche gerade nach einer Antwort.",
-    "checking": "Ich prüfe das kurz.",
-    "still_working": "Einen Moment noch."
+    "wait_01": "Gute Frage. Ich sortiere kurz meine Gedanken.",
+    "wait_02": "Einen kleinen Augenblick, ich bin schon dran.",
+    "wait_03": "Da muss ich kurz mein digitales Gehirn bemühen.",
+    "wait_04": "Ich denke nach. Das sieht von außen einfacher aus, als es ist.",
+    "wait_05": "Momentchen, ich kümmere mich darum.",
+    "wait_06": "Ich suche mal in den Weiten des Wissens.",
+    "wait_07": "Kurz Geduld, die Antwort ist hoffentlich nicht auf Urlaub.",
+    "wait_08": "Ich schaue mir das genauer an.",
+    "wait_09": "Lass mich kurz nachdenken, bevor ich Unsinn erzähle.",
+    "wait_10": "Ich bin gleich zurück. Also, digital gesehen.",
+    "wait_11": "Eine gute Antwort braucht manchmal einen kleinen Anlauf.",
+    "wait_12": "Ich bringe meine Gedanken in eine halbwegs gerade Reihe.",
+    "wait_13": "Sekündchen, ich prüfe das.",
+    "wait_14": "Ich gehe der Sache auf den Grund.",
+    "wait_15": "Mein inneres Lexikon blättert gerade.",
+    "wait_16": "Ich frage mal meine grauen, äh, digitalen Zellen.",
+    "wait_17": "Das klingt interessant. Ich schaue nach.",
+    "wait_18": "Ich bin am Rechnen, Suchen oder Nachdenken. Je nachdem.",
+    "wait_19": "Einen Moment bitte, die Antwort wird gerade zusammengesetzt.",
+    "wait_20": "Ich hole kurz etwas weiter aus. Im übertragenen Sinn.",
+    "wait_21": "Ich prüfe lieber einmal mehr als einmal falsch.",
+    "wait_22": "Gleich gibt es Erkenntnisse. Hoffentlich.",
+    "wait_23": "Ich mache mich schlau. Schlauer geht immer.",
+    "wait_24": "Kurz warten, ich durchforste meine Möglichkeiten.",
+    "wait_25": "Ich bin dran. Meine Gedanken tragen nur keine Laufschuhe.",
+    "wait_26": "Das verdient eine ordentliche Antwort. Einen Moment.",
+    "wait_27": "Ich schaue mal, was ich dazu herausfinden kann.",
+    "wait_28": "Bitte einen Augenblick. Die Zahnräder drehen sich.",
+    "wait_29": "Ich suche die passende Information, nicht irgendeine.",
+    "wait_30": "Ich bin gleich so weit. Vermutlich.",
+    "wait_31": "Einmal kurz tief durch die Daten atmen.",
+    "wait_32": "Ich kümmere mich. Du kannst ganz entspannt bleiben.",
+    "wait_33": "Ich klopfe mal bei meinem Wissensschatz an.",
+    "wait_34": "Das muss ich kurz überprüfen.",
+    "wait_35": "Ich sammle gerade die Puzzleteile.",
+    "wait_36": "Moment, ich möchte dir keinen Quatsch erzählen.",
+    "wait_37": "Ich bin auf Spurensuche im Daten-Dschungel.",
+    "wait_38": "Die Antwort ist unterwegs. Sie hat nur noch nicht eingecheckt.",
+    "wait_39": "Ich rechne kurz nach. Finger habe ich dafür genug, virtuell.",
+    "wait_40": "Ich schaue, was sich machen lässt.",
+    "wait_41": "Ein bisschen Geduld, ich bin kein Schnellkochtopf.",
+    "wait_42": "Ich prüfe das lieber, bevor ich mich zu weit aus dem Fenster lehne.",
+    "wait_43": "Ich sortiere gerade Fakten von Fantasie.",
+    "wait_44": "Ich bin dabei, die richtige Schublade zu finden.",
+    "wait_45": "Kurz Geduld. Mein Arbeitsspeicher ist heute gesprächig.",
+    "wait_46": "Ich suche noch die letzte fehlende Information.",
+    "wait_47": "Ich mache mich auf die Suche. Nicht weglaufen!",
+    "wait_48": "Das dauert einen kleinen Moment. Ich bleibe dran.",
+    "wait_49": "Ich poliere die Antwort noch ein bisschen auf.",
+    "wait_50": "Fast fertig. Zumindest bin ich optimistisch."
 }
 
 
-def add_wait_event(job_id, name):
+def choose_wait_sound(excluded=None):
+    excluded = set(excluded or ())
+    choices = [name for name in WAIT_SOUND_TEXTS if name not in excluded]
+    return random.choice(choices or list(WAIT_SOUND_TEXTS))
+
+
+
+def add_wait_event(job_id, name=None):
     with voice_jobs_lock:
         job = voice_jobs.get(job_id)
         if not job or job["status"] != "processing":
@@ -213,6 +267,13 @@ def cleanup_voice_jobs():
 
 
 def process_voice_job(job_id, audio_data, filename, content_type, session_id):
+    stop_waiting = threading.Event()
+
+    def wait_heartbeat():
+        while not stop_waiting.wait(12):
+            add_wait_event(job_id)
+
+    threading.Thread(target=wait_heartbeat, daemon=True).start()
     try:
         with httpx.Client(timeout=180) as http:
             stt = http.post(
@@ -226,13 +287,9 @@ def process_voice_job(job_id, audio_data, filename, content_type, session_id):
         if not transcript:
             raise RuntimeError("Whisper hat keinen Text erkannt")
 
-        add_wait_event(job_id, "thinking")
         answer = ask_ai(
             transcript, session_id,
-            on_tool_call=lambda names: add_wait_event(
-                job_id, "searching" if any(n in ("get_news", "get_weather") for n in names)
-                else "checking"
-            )
+            on_tool_call=lambda names: add_wait_event(job_id)
         )
         output_audio = synthesize(answer)
         with voice_jobs_lock:
@@ -248,6 +305,8 @@ def process_voice_job(job_id, audio_data, filename, content_type, session_id):
             if job:
                 job.update(status="failed", error=str(error)[:500],
                            completed_at=time.time())
+    finally:
+        stop_waiting.set()
 
 
 
@@ -613,10 +672,12 @@ async def create_voice_job(
     with voice_jobs_lock:
         if len(voice_jobs) >= MAX_VOICE_JOBS:
             raise HTTPException(status_code=503, detail="Zu viele laufende Sprachaufträge")
+        first_sound = choose_wait_sound()
         voice_jobs[job_id] = {
             "status": "processing", "created_at": time.time(),
             "session_id": session_id, "wait_sounds": [
-                {"sequence": 1, "name": "thinking", "url": "/voice/wait-sounds/thinking"}
+                {"sequence": 1, "name": first_sound,
+                 "url": f"/voice/wait-sounds/{first_sound}"}
             ]
         }
 
