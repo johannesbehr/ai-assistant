@@ -557,6 +557,67 @@ void runOpusLoopbackTask() {
                   opusLoopbackTaskOk ? "DONE" : "FAILED");
 }
 
+bool encodeRecordingToOpusStream(uint8_t*& body, size_t& bodyBytes) {
+    body = nullptr;
+    bodyBytes = 0;
+    if (!hasRecording || recordedSamples == 0) return false;
+
+    constexpr size_t FRAME_SAMPLES = 320; // 20 ms at 16 kHz
+    constexpr size_t MAX_PACKET_BYTES = 1275;
+    const size_t frameCount = (recordedSamples + FRAME_SAMPLES - 1) / FRAME_SAMPLES;
+    const size_t capacity = frameCount * (MAX_PACKET_BYTES + 2);
+    body = static_cast<uint8_t*>(heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!body) {
+        Serial.println("ERROR: Could not allocate Opus upload buffer.");
+        return false;
+    }
+
+    int encoderError = OPUS_OK;
+    OpusEncoder* encoder = opus_encoder_create(SAMPLE_RATE_HZ, 1, OPUS_APPLICATION_VOIP, &encoderError);
+    if (!encoder || encoderError != OPUS_OK) {
+        Serial.printf("ERROR: Opus encoder init failed: %d\\n", encoderError);
+        if (encoder) opus_encoder_destroy(encoder);
+        heap_caps_free(body);
+        body = nullptr;
+        return false;
+    }
+    opus_encoder_ctl(encoder, OPUS_SET_BITRATE(24000));
+    opus_encoder_ctl(encoder, OPUS_SET_COMPLEXITY(5));
+    opus_encoder_ctl(encoder, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+
+    int16_t frame[FRAME_SAMPLES];
+    uint8_t packet[MAX_PACKET_BYTES];
+    size_t position = 0;
+    size_t written = 0;
+    bool ok = true;
+    while (position < recordedSamples) {
+        const size_t valid = min(FRAME_SAMPLES, recordedSamples - position);
+        memcpy(frame, recording + position, valid * sizeof(int16_t));
+        if (valid < FRAME_SAMPLES) memset(frame + valid, 0, (FRAME_SAMPLES - valid) * sizeof(int16_t));
+        const int packetBytes = opus_encode(encoder, frame, FRAME_SAMPLES, packet, sizeof(packet));
+        if (packetBytes <= 0 || packetBytes > static_cast<int>(MAX_PACKET_BYTES)) {
+            Serial.printf("ERROR: Opus encode failed at frame %u: %d\\n", static_cast<unsigned>(position / FRAME_SAMPLES), packetBytes);
+            ok = false;
+            break;
+        }
+        body[written++] = static_cast<uint8_t>(packetBytes >> 8);
+        body[written++] = static_cast<uint8_t>(packetBytes);
+        memcpy(body + written, packet, static_cast<size_t>(packetBytes));
+        written += static_cast<size_t>(packetBytes);
+        position += valid;
+        if (((position / FRAME_SAMPLES) % 20) == 0) vTaskDelay(pdMS_TO_TICKS(1));
+    }
+
+    opus_encoder_destroy(encoder);
+    if (!ok) {
+        heap_caps_free(body);
+        body = nullptr;
+        return false;
+    }
+    bodyBytes = written;
+    Serial.printf("OPUS_UPLOAD_ENCODED frames=%u bytes=%u\\n", static_cast<unsigned>(frameCount), static_cast<unsigned>(bodyBytes));
+    return true;
+}
 bool uploadRecordingAndPlayReply() {
     if (!hasRecording || recordedSamples == 0) return false;
 
@@ -566,66 +627,27 @@ bool uploadRecordingAndPlayReply() {
                   static_cast<unsigned long>(millis()),
                   static_cast<unsigned>(recordedSamples),
                   static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
-    Serial.println("\nPreparing asynchronous WAV upload...");
-    const char* boundary = "----ESP32VoiceAssistantBoundary7MA4YWxk";
-    String sessionPart;
-    if (conversationSessionId.length() > 0) {
-        sessionPart = String("--") + boundary +
-            "\r\nContent-Disposition: form-data; name=\"session_id\"\r\n\r\n" +
-            conversationSessionId + "\r\n";
-    }
-    const String prefix = sessionPart + String("--") + boundary +
-        "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n"
-        "Content-Type: audio/wav\r\n\r\n";
-    const String suffix = String("\r\n--") + boundary + "--\r\n";
-    const size_t pcmBytes = recordedSamples * sizeof(int16_t);
-    const size_t wavBytes = WAV_HEADER_SIZE + pcmBytes;
-    const size_t bodyBytes = prefix.length() + wavBytes + suffix.length();
-    uint8_t* body = static_cast<uint8_t*>(
-        heap_caps_malloc(bodyBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!body) {
-        Serial.println("ERROR: Upload allocation failed.");
-        return false;
-    }
+    Serial.println("\nPreparing framed Opus upload...");
+    uint8_t* body = nullptr;
+    size_t bodyBytes = 0;
+    if (!encodeRecordingToOpusStream(body, bodyBytes)) return false;
 
-    size_t pos = 0;
-    memcpy(body + pos, prefix.c_str(), prefix.length());
-    pos += prefix.length();
-    uint8_t* wav = body + pos;
-    memcpy(wav, "RIFF", 4);
-    writeLe32(wav + 4, static_cast<uint32_t>(36 + pcmBytes));
-    memcpy(wav + 8, "WAVEfmt ", 8);
-    writeLe32(wav + 16, 16);
-    writeLe16(wav + 20, 1);
-    writeLe16(wav + 22, 1);
-    writeLe32(wav + 24, SAMPLE_RATE_HZ);
-    writeLe32(wav + 28, SAMPLE_RATE_HZ * 2);
-    writeLe16(wav + 32, 2);
-    writeLe16(wav + 34, 16);
-    memcpy(wav + 36, "data", 4);
-    writeLe32(wav + 40, static_cast<uint32_t>(pcmBytes));
-    memcpy(wav + WAV_HEADER_SIZE, recording, pcmBytes);
-    pos += wavBytes;
-    memcpy(body + pos, suffix.c_str(), suffix.length());
-
-    logTick("UPLOAD_BODY_PREPARED", requestStartedAt);
     WiFiClientSecure client;
     client.setInsecure();
     HTTPClient http;
-    if (!http.begin(client, String(ASSISTANT_BASE_URL) + "/voice/jobs")) {
+    String uploadUrl = String(ASSISTANT_BASE_URL) + "/voice/opus-stream";
+    if (conversationSessionId.length() > 0) uploadUrl += "?session_id=" + conversationSessionId;
+    if (!http.begin(client, uploadUrl)) {
         heap_caps_free(body);
         return false;
     }
     http.setTimeout(API_TIMEOUT_MS);
     http.addHeader("Authorization", makeAuthorizationHeader());
-    http.addHeader("Content-Type", String("multipart/form-data; boundary=") + boundary);
+    http.addHeader("Content-Type", "application/octet-stream");
     setLeds(true, true);
-    Serial.printf("Uploading %.2f seconds...\n",
-                  static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
+    Serial.printf("Uploading %.2f seconds as Opus...\\n", static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
     const uint32_t uploadStartedAt = millis();
-    Serial.printf("[T+%lu ms] UPLOAD_START bytes=%u\n",
-                  static_cast<unsigned long>(uploadStartedAt),
-                  static_cast<unsigned>(bodyBytes));
+    Serial.printf("[T+%lu ms] OPUS_UPLOAD_START bytes=%u\\n", static_cast<unsigned long>(uploadStartedAt), static_cast<unsigned>(bodyBytes));
     const int status = http.POST(body, bodyBytes);
     logTick("UPLOAD_POST_COMPLETE", uploadStartedAt);
     heap_caps_free(body);
