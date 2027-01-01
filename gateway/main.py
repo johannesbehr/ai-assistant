@@ -677,7 +677,8 @@ def stream_voice_job_result(job_id: str, _: str = Depends(admin_auth)):
         headers = {
             "X-Session-ID": job["session_id"],
             "X-Transcript": " ".join(job["transcript"].split())[:500].encode("latin-1", "replace").decode("latin-1"),
-            "X-Assistant-Reply": " ".join(job["answer"].split())[:500].encode("latin-1", "replace").decode("latin-1")
+            "X-Assistant-Reply": " ".join(job["answer"].split())[:500].encode("latin-1", "replace").decode("latin-1"),
+            "Content-Length": str(len(audio))
         }
 
     def chunks():
