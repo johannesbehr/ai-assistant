@@ -649,7 +649,7 @@ bool encodeRecordingToOpusStream(uint8_t*& body, size_t& bodyBytes) {
 
     Serial.println("Starting Opus encoder task on core 0...");
     const BaseType_t result = xTaskCreatePinnedToCore(
-        opusEncodeWorkerTask, "opusEncode", 8192,
+        opusEncodeWorkerTask, "opusEncode", 32768,
         &opusEncodeTaskContext, 2, nullptr, 0);
     if (result != pdPASS) {
         Serial.println("ERROR: Could not start Opus encoder task.");
