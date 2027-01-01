@@ -34,8 +34,8 @@ Nutze die verfügbaren Werkzeuge, wenn aktuelle Informationen benötigt werden. 
 
 LOCAL_TIMEZONE = ZoneInfo(os.getenv("ASSISTANT_TIMEZONE", "Europe/Berlin"))
 LOCATION_NAME = os.getenv("ASSISTANT_LOCATION", "Braunschweig-Ölper")
-WEATHER_LATITUDE = float(os.getenv("WEATHER_LATITUDE", "52.292"))
-WEATHER_LONGITUDE = float(os.getenv("WEATHER_LONGITUDE", "10.493"))
+WEATHER_LATITUDE = float(os.getenv("WEATHER_LATITUDE", "52.287262"))
+WEATHER_LONGITUDE = float(os.getenv("WEATHER_LONGITUDE", "10.497067"))
 NEWS_FEED_URL = os.getenv("NEWS_FEED_URL", "https://www.tagesschau.de/infoservices/alle-meldungen-100~rss2.xml")
 
 TOOLS = [
@@ -219,7 +219,8 @@ def ask_ai(text, session_id):
     config = read_config()
     history = sessions.setdefault(session_id, [{"role": "system", "content": SYSTEM_PROMPT}])
     now = datetime.now(LOCAL_TIMEZONE)
-    context = f"\n\nAktueller lokaler Zeitpunkt: {now.strftime('%A, %d.%m.%Y, %H:%M:%S')} ({LOCAL_TIMEZONE}). Standort: {LOCATION_NAME}."
+    weekdays = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+    context = f"\n\nAktueller lokaler Zeitpunkt: {weekdays[now.weekday()]}, {now.strftime('%d.%m.%Y, %H:%M:%S')} ({LOCAL_TIMEZONE}). Standort: {LOCATION_NAME}."
     history[0]["content"] = SYSTEM_PROMPT + context
     history.append({"role": "user", "content": text})
 
