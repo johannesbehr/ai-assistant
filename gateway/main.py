@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import uuid
 import base64
 import hmac
@@ -215,7 +216,44 @@ def get_client(config):
     raise HTTPException(status_code=400, detail="Unbekannter Provider")
 
 
+def is_datetime_question(text):
+    normalized = text.lower().strip()
+    normalized = re.sub(r"[?!.,;:]+$", "", normalized)
+    patterns = [
+        r"^(wie spät ist es|wie viel uhr ist es)( gerade| jetzt| aktuell)?$",
+        r"^(sag|sage) mir (bitte )?die uhrzeit$",
+        r"^(welches|was für ein) datum haben wir( heute)?$",
+        r"^welcher wochentag ist (heute|morgen)$",
+        r"^welchen tag haben wir( heute)?$",
+        r"^wie ist das heutige datum$"
+    ]
+    return any(re.match(pattern, normalized) for pattern in patterns)
+
+
+def direct_datetime_answer(text):
+    value = tool_get_datetime()
+    normalized = text.lower()
+    if "morgen" in normalized:
+        from datetime import timedelta
+        tomorrow = datetime.now(LOCAL_TIMEZONE) + timedelta(days=1)
+        weekdays = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+        return f"Morgen ist {weekdays[tomorrow.weekday()]}, der {tomorrow.strftime('%d.%m.%Y')}."
+    if "wochentag" in normalized or "welchen tag" in normalized:
+        return f"Heute ist {value['weekday']}."
+    if "datum" in normalized or "welches datum" in normalized:
+        return f"Heute ist {value['weekday']}, der {value['date']}."
+    return f"Es ist {value['time'][:5]} Uhr."
+
+
 def ask_ai(text, session_id):
+    # Datum und Uhrzeit deterministisch beantworten. Kein LLM-Aufruf nötig.
+    if is_datetime_question(text):
+        answer = direct_datetime_answer(text)
+        history = sessions.setdefault(session_id, [{"role": "system", "content": SYSTEM_PROMPT}])
+        history.append({"role": "user", "content": text})
+        history.append({"role": "assistant", "content": answer})
+        return answer
+
     config = read_config()
     history = sessions.setdefault(session_id, [{"role": "system", "content": SYSTEM_PROMPT}])
     now = datetime.now(LOCAL_TIMEZONE)
