@@ -802,28 +802,35 @@ OpusUploadTaskContext opusUploadTaskContext;
 
 void opusUploadWorkerTask(void* parameter) {
     auto* context = static_cast<OpusUploadTaskContext*>(parameter);
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
 
-    String uploadUrl = String(ASSISTANT_BASE_URL) + "/voice/opus-stream";
-    if (conversationSessionId.length() > 0) {
-        uploadUrl += "?session_id=" + conversationSessionId;
+    // Keep all C++ objects in an inner scope. Their destructors must run
+    // before this FreeRTOS task deletes itself; vTaskDelete() does not unwind
+    // the C++ stack and therefore does not invoke automatic-object destructors.
+    {
+        WiFiClientSecure client;
+        client.setInsecure();
+        HTTPClient http;
+
+        String uploadUrl = String(ASSISTANT_BASE_URL) + "/voice/opus-stream";
+        if (conversationSessionId.length() > 0) {
+            uploadUrl += "?session_id=" + conversationSessionId;
+        }
+
+        int status = HTTPC_ERROR_CONNECTION_REFUSED;
+        String response;
+        if (http.begin(client, uploadUrl)) {
+            http.setTimeout(HTTP_CLIENT_TIMEOUT_MS);
+            http.addHeader("Authorization", makeAuthorizationHeader());
+            http.addHeader("Content-Type", "application/octet-stream");
+            status = http.POST(context->body, context->bodyBytes);
+            if (status > 0) response = http.getString();
+            http.end();
+        }
+
+        context->status = status;
+        context->response = response;
     }
 
-    int status = HTTPC_ERROR_CONNECTION_REFUSED;
-    String response;
-    if (http.begin(client, uploadUrl)) {
-        http.setTimeout(HTTP_CLIENT_TIMEOUT_MS);
-        http.addHeader("Authorization", makeAuthorizationHeader());
-        http.addHeader("Content-Type", "application/octet-stream");
-        status = http.POST(context->body, context->bodyBytes);
-        if (status > 0) response = http.getString();
-        http.end();
-    }
-
-    context->status = status;
-    context->response = response;
     context->done = true;
     vTaskDelete(nullptr);
 }
