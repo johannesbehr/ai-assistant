@@ -2,6 +2,9 @@
 #include <esp_heap_caps.h>
 #include <esp32-hal-psram.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <mbedtls/base64.h>
 
 #include "secrets.h"
 
@@ -11,6 +14,7 @@
 namespace {
 constexpr uint32_t SAMPLE_RATE_HZ = 16000;
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
+constexpr uint32_t API_TIMEOUT_MS = 10000;
 constexpr uint32_t MAX_RECORDING_SECONDS = 30;
 constexpr size_t MAX_RECORDING_SAMPLES =
     SAMPLE_RATE_HZ * MAX_RECORDING_SECONDS;
@@ -63,6 +67,61 @@ bool initializeWiFi() {
     Serial.println(WiFi.localIP());
     Serial.printf("Signal strength: %d dBm\n", WiFi.RSSI());
     return true;
+}
+
+bool testAssistantGateway() {
+    Serial.println();
+    Serial.println("Testing AI Assistant gateway...");
+
+    WiFiClientSecure client;
+    // Temporary first-connection test: TLS encryption is used, but the
+    // server certificate is not yet verified. We will add the CA certificate
+    // once the network path and authentication are confirmed.
+    client.setInsecure();
+
+    HTTPClient http;
+    const String url = String(ASSISTANT_BASE_URL) + "/api/config";
+    if (!http.begin(client, url)) {
+        Serial.println("ERROR: Could not initialize HTTPS connection.");
+        return false;
+    }
+
+    http.setTimeout(API_TIMEOUT_MS);
+
+    const String credentials = String(ASSISTANT_USER) + ":" + String(ASSISTANT_PASSWORD);
+    unsigned char encoded[256];
+    size_t encodedLength = 0;
+    const int encodeResult = mbedtls_base64_encode(
+        encoded, sizeof(encoded), &encodedLength,
+        reinterpret_cast<const unsigned char*>(credentials.c_str()),
+        credentials.length());
+
+    if (encodeResult != 0) {
+        Serial.printf("ERROR: Could not encode HTTP credentials (%d).\\n", encodeResult);
+        http.end();
+        return false;
+    }
+
+    encoded[encodedLength] = '\\0';
+    http.addHeader("Authorization", "Basic " + String(reinterpret_cast<char*>(encoded)));
+
+    const int status = http.GET();
+    if (status == HTTP_CODE_OK) {
+        Serial.println("AI Assistant gateway: authenticated connection successful.");
+        Serial.println("Gateway response:");
+        Serial.println(http.getString());
+        http.end();
+        return true;
+    }
+
+    Serial.printf("AI Assistant gateway returned HTTP %d\\n", status);
+    if (status > 0) {
+        Serial.println(http.getString());
+    } else {
+        Serial.printf("HTTPS error: %s\\n", http.errorToString(status).c_str());
+    }
+    http.end();
+    return false;
 }
 
 bool initializeAudio() {
@@ -226,7 +285,10 @@ void setup() {
     Serial.printf("Codec: %s\n", board_config::CODEC_NAME);
     Serial.println("========================================");
 
-    initializeWiFi();
+    const bool wifiConnected = initializeWiFi();
+    if (wifiConnected) {
+        testAssistantGateway();
+    }
 
     if (!initializeAudio()) {
         Serial.println("Parrot test halted. Check the serial log.");
