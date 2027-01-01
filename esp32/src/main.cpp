@@ -7,6 +7,7 @@
 #include <mbedtls/base64.h>
 #include <cstring>
 #include <ArduinoJson.h>
+#include <opus.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
@@ -76,6 +77,54 @@ void logTick(const char* label, uint32_t startedAt) {
 void logEvent(const char* label) {
     Serial.printf("[T+%lu ms] %s\n",
                   static_cast<unsigned long>(millis()), label);
+}
+
+volatile bool opusSelfTestDone = false;
+volatile bool opusSelfTestOk = false;
+
+void opusCodecSelfTestTask(void* parameter) {
+    const uint32_t started = millis();
+    int encoderError = OPUS_OK;
+    int decoderError = OPUS_OK;
+    OpusEncoder* encoder = opus_encoder_create(
+        SAMPLE_RATE_HZ, 1, OPUS_APPLICATION_VOIP, &encoderError);
+    OpusDecoder* decoder = opus_decoder_create(
+        SAMPLE_RATE_HZ, 1, &decoderError);
+
+    bool ok = encoder && decoder &&
+              encoderError == OPUS_OK && decoderError == OPUS_OK;
+    int16_t pcm[320];
+    int16_t decoded[1920];
+    uint8_t packet[1276];
+    int encodedBytes = OPUS_INTERNAL_ERROR;
+    int decodedSamples = OPUS_INTERNAL_ERROR;
+
+    if (ok) {
+        for (size_t i = 0; i < 320; ++i) {
+            pcm[i] = (i % 40 < 20) ? 5000 : -5000;
+        }
+        encodedBytes = opus_encode(encoder, pcm, 320, packet, sizeof(packet));
+        ok = encodedBytes > 0;
+    }
+    if (ok) {
+        decodedSamples = opus_decode(
+            decoder, packet, encodedBytes, decoded, 1920, 0);
+        ok = decodedSamples == 320;
+    }
+
+    if (encoder) opus_encoder_destroy(encoder);
+    if (decoder) opus_decoder_destroy(decoder);
+
+    opusSelfTestOk = ok;
+    opusSelfTestDone = true;
+    Serial.printf(
+        "[T+%lu ms] OPUS_SELF_TEST %s encoded=%d decoded_samples=%d duration=%lu ms\n",
+        static_cast<unsigned long>(millis()),
+        ok ? "PASS" : "FAIL",
+        encodedBytes,
+        decodedSamples,
+        static_cast<unsigned long>(millis() - started));
+    vTaskDelete(nullptr);
 }
 
 bool initializeWiFi() {
@@ -729,6 +778,16 @@ void setup() {
         while (true) {
             delay(1000);
         }
+    }
+
+    opusSelfTestDone = false;
+    opusSelfTestOk = false;
+    const BaseType_t opusTaskResult = xTaskCreatePinnedToCore(
+        opusCodecSelfTestTask, "opusSelfTest", 32768, nullptr, 1, nullptr, 0);
+    if (opusTaskResult == pdPASS) {
+        while (!opusSelfTestDone) delay(10);
+    } else {
+        Serial.println("WARNING: Could not start Opus self-test task.");
     }
 
     audioQueue = xQueueCreate(AUDIO_QUEUE_LENGTH, sizeof(AudioQueueItem));
