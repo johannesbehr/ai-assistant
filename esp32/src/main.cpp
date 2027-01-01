@@ -50,16 +50,16 @@ bool initializeAudio() {
     recording = static_cast<int16_t*>(
         heap_caps_malloc(recordingBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (recording == nullptr) {
-        Serial.printf("ERROR: Could not allocate %u bytes in PSRAM. Free PSRAM: %u bytes\\n",
+        Serial.printf("ERROR: Could not allocate %u bytes in PSRAM. Free PSRAM: %u bytes\n",
                       static_cast<unsigned>(recordingBytes),
                       static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
         return false;
     }
 
-    Serial.printf("PSRAM detected: %u bytes total, %u bytes free\\n",
+    Serial.printf("PSRAM detected: %u bytes total, %u bytes free\n",
                   static_cast<unsigned>(ESP.getPsramSize()),
                   static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
-    Serial.printf("Recording buffer: %u bytes allocated in PSRAM\\n",
+    Serial.printf("Recording buffer: %u bytes allocated in PSRAM\n",
                   static_cast<unsigned>(recordingBytes));
 
     Serial.println("Initializing ES8388 for microphone + speaker...");
