@@ -2,8 +2,8 @@ FROM python:3.11-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1
 
-RUN apt-get update \\
-    && apt-get install -y --no-install-recommends libopus0 \\
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libopus0 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir \
@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir \
 WORKDIR /app
 
 COPY main.py /app/main.py
+COPY opus_codec.py /app/opus_codec.py
 COPY admin.html /app/admin.html
 
 EXPOSE 8080
