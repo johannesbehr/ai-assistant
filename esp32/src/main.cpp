@@ -251,6 +251,7 @@ bool uploadRecordingAndPlayReply() {
     heap_caps_free(body);
 
     if (status != HTTP_CODE_OK) {
+        setLeds(false, false);
         Serial.printf("Voice endpoint returned HTTP %d\n", status);
         if (status > 0) {
             Serial.println(http.getString());
