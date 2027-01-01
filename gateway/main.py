@@ -223,14 +223,6 @@ def get_client(config):
 
 
 def ask_ai(text, session_id):
-    # Datum und Uhrzeit deterministisch beantworten. Kein LLM-Aufruf nötig.
-    if is_datetime_question(text):
-        answer = direct_datetime_answer(text)
-        history = sessions.setdefault(session_id, [{"role": "system", "content": SYSTEM_PROMPT}])
-        history.append({"role": "user", "content": text})
-        history.append({"role": "assistant", "content": answer})
-        return answer
-
     config = read_config()
     history = sessions.setdefault(session_id, [{"role": "system", "content": SYSTEM_PROMPT}])
     now = datetime.now(LOCAL_TIMEZONE)
