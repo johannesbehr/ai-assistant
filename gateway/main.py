@@ -275,6 +275,7 @@ def process_voice_job(job_id, audio_data, filename, content_type, session_id):
 
     threading.Thread(target=wait_heartbeat, daemon=True).start()
     try:
+        stage_started = time.monotonic()
         with httpx.Client(timeout=180) as http:
             stt = http.post(
                 f"{WHISPER_URL}/transcribe",
@@ -284,14 +285,19 @@ def process_voice_job(job_id, audio_data, filename, content_type, session_id):
         if stt.status_code != 200:
             raise RuntimeError("Fehler beim Sprachdienst Whisper")
         transcript = stt.json().get("text", "").strip()
+        print(f"VOICE-JOB {job_id}: Whisper {time.monotonic() - stage_started:.2f}s", flush=True)
         if not transcript:
             raise RuntimeError("Whisper hat keinen Text erkannt")
 
+        stage_started = time.monotonic()
         answer = ask_ai(
             transcript, session_id,
             on_tool_call=lambda names: add_wait_event(job_id)
         )
+        print(f"VOICE-JOB {job_id}: KI {time.monotonic() - stage_started:.2f}s", flush=True)
+        stage_started = time.monotonic()
         output_audio = synthesize(answer)
+        print(f"VOICE-JOB {job_id}: Piper {time.monotonic() - stage_started:.2f}s", flush=True)
         with voice_jobs_lock:
             job = voice_jobs.get(job_id)
             if job:
