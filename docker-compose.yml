@@ -62,6 +62,10 @@ services:
     environment:
       WHISPER_URL: http://ai-whisper:8000
       PIPER_URL: http://ai-piper:5000
+      ASSISTANT_TIMEZONE: Europe/Berlin
+      ASSISTANT_LOCATION: Braunschweig-Ölper
+      WEATHER_LATITUDE: "52.292"
+      WEATHER_LONGITUDE: "10.493"
       PYTHONUNBUFFERED: "1"
     ports:
       - "127.0.0.1:8080:8080"
