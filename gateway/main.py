@@ -14,7 +14,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, UploadFile, HTTPException, Depends, Form, BackgroundTasks
-from fastapi.responses import Response, FileResponse
+from fastapi.responses import Response, FileResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 from openai import OpenAI
@@ -657,6 +657,35 @@ def get_voice_job_result(job_id: str, _: str = Depends(admin_auth)):
             "X-Assistant-Reply": " ".join(job["answer"].split())[:500].encode("latin-1", "replace").decode("latin-1")
         }
     return Response(content=audio, media_type="audio/wav", headers=headers)
+
+
+
+@app.get("/voice/jobs/{job_id}/result/stream")
+def stream_voice_job_result(job_id: str, _: str = Depends(admin_auth)):
+    # The complete WAV is synthesized on the server. Transfer it in small
+    # chunks so the ESP32 can consume it incrementally without a full-size
+    # response allocation. True live TTS streaming can replace this later.
+    with voice_jobs_lock:
+        job = voice_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Sprachauftrag nicht gefunden oder abgelaufen")
+        if job["status"] == "processing":
+            raise HTTPException(status_code=409, detail="Antwort wird noch verarbeitet")
+        if job["status"] == "failed":
+            raise HTTPException(status_code=502, detail=job.get("error", "Sprachauftrag fehlgeschlagen"))
+        audio = job["audio"]
+        headers = {
+            "X-Session-ID": job["session_id"],
+            "X-Transcript": " ".join(job["transcript"].split())[:500].encode("latin-1", "replace").decode("latin-1"),
+            "X-Assistant-Reply": " ".join(job["answer"].split())[:500].encode("latin-1", "replace").decode("latin-1")
+        }
+
+    def chunks():
+        chunk_size = 4096
+        for offset in range(0, len(audio), chunk_size):
+            yield audio[offset:offset + chunk_size]
+
+    return StreamingResponse(chunks(), media_type="audio/wav", headers=headers)
 
 
 @app.get("/voice/wait-sounds/{name}")
