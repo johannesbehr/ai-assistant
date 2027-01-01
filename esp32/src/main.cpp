@@ -5,6 +5,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <mbedtls/base64.h>
+#include <cstring>
 
 #include "secrets.h"
 
@@ -14,7 +15,9 @@
 namespace {
 constexpr uint32_t SAMPLE_RATE_HZ = 16000;
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
-constexpr uint32_t API_TIMEOUT_MS = 10000;
+constexpr uint32_t API_TIMEOUT_MS = 180000;
+constexpr size_t WAV_HEADER_SIZE = 44;
+constexpr size_t MAX_RESPONSE_AUDIO_BYTES = 2 * 1024 * 1024;
 constexpr uint32_t MAX_RECORDING_SECONDS = 30;
 constexpr size_t MAX_RECORDING_SAMPLES =
     SAMPLE_RATE_HZ * MAX_RECORDING_SECONDS;
@@ -122,6 +125,229 @@ bool testAssistantGateway() {
     }
     http.end();
     return false;
+}
+
+
+String makeAuthorizationHeader() {
+    const String credentials = String(ASSISTANT_USER) + ":" + String(ASSISTANT_PASSWORD);
+    unsigned char encoded[256];
+    size_t encodedLength = 0;
+    if (mbedtls_base64_encode(encoded, sizeof(encoded), &encodedLength,
+            reinterpret_cast<const unsigned char*>(credentials.c_str()),
+            credentials.length()) != 0) {
+        return String();
+    }
+    encoded[encodedLength] = '\0';
+    return "Basic " + String(reinterpret_cast<char*>(encoded));
+}
+
+void writeLe16(uint8_t* p, uint16_t value) {
+    p[0] = static_cast<uint8_t>(value);
+    p[1] = static_cast<uint8_t>(value >> 8);
+}
+
+void writeLe32(uint8_t* p, uint32_t value) {
+    p[0] = static_cast<uint8_t>(value);
+    p[1] = static_cast<uint8_t>(value >> 8);
+    p[2] = static_cast<uint8_t>(value >> 16);
+    p[3] = static_cast<uint8_t>(value >> 24);
+}
+
+uint16_t readLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint32_t readLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+bool uploadRecordingAndPlayReply() {
+    if (!hasRecording || recordedSamples == 0) {
+        Serial.println("No recording to send.");
+        return false;
+    }
+
+    Serial.println();
+    Serial.println("Preparing WAV upload...");
+    const char* boundary = "----ESP32VoiceAssistantBoundary7MA4YWxk";
+    const String prefix = String("--") + boundary +
+        "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n"
+        "Content-Type: audio/wav\r\n\r\n";
+    const String suffix = String("\r\n--") + boundary + "--\r\n";
+    const size_t pcmBytes = recordedSamples * sizeof(int16_t);
+    const size_t wavBytes = WAV_HEADER_SIZE + pcmBytes;
+    const size_t bodyBytes = prefix.length() + wavBytes + suffix.length();
+
+    uint8_t* body = static_cast<uint8_t*>(
+        heap_caps_malloc(bodyBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!body) {
+        Serial.printf("ERROR: Could not allocate %u bytes for upload.\n",
+                      static_cast<unsigned>(bodyBytes));
+        return false;
+    }
+
+    size_t pos = 0;
+    memcpy(body + pos, prefix.c_str(), prefix.length());
+    pos += prefix.length();
+
+    uint8_t* wav = body + pos;
+    memcpy(wav, "RIFF", 4);
+    writeLe32(wav + 4, static_cast<uint32_t>(36 + pcmBytes));
+    memcpy(wav + 8, "WAVEfmt ", 8);
+    writeLe32(wav + 16, 16);
+    writeLe16(wav + 20, 1);
+    writeLe16(wav + 22, 1);
+    writeLe32(wav + 24, SAMPLE_RATE_HZ);
+    writeLe32(wav + 28, SAMPLE_RATE_HZ * 2);
+    writeLe16(wav + 32, 2);
+    writeLe16(wav + 34, 16);
+    memcpy(wav + 36, "data", 4);
+    writeLe32(wav + 40, static_cast<uint32_t>(pcmBytes));
+    memcpy(wav + WAV_HEADER_SIZE, recording, pcmBytes);
+    pos += wavBytes;
+
+    memcpy(body + pos, suffix.c_str(), suffix.length());
+
+    WiFiClientSecure client;
+    // Temporary until the server CA certificate is installed.
+    client.setInsecure();
+
+    HTTPClient http;
+    const String url = String(ASSISTANT_BASE_URL) + "/voice";
+    if (!http.begin(client, url)) {
+        Serial.println("ERROR: Could not initialize voice upload.");
+        heap_caps_free(body);
+        return false;
+    }
+
+    http.setTimeout(API_TIMEOUT_MS);
+    http.addHeader("Authorization", makeAuthorizationHeader());
+    http.addHeader("Content-Type", String("multipart/form-data; boundary=") + boundary);
+    http.addHeader("Accept", "audio/wav");
+
+    Serial.printf("Uploading %.2f seconds (%u bytes)...\n",
+                  static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ,
+                  static_cast<unsigned>(bodyBytes));
+    const int status = http.POST(body, bodyBytes);
+    heap_caps_free(body);
+
+    if (status != HTTP_CODE_OK) {
+        Serial.printf("Voice endpoint returned HTTP %d\n", status);
+        if (status > 0) {
+            Serial.println(http.getString());
+        } else {
+            Serial.printf("HTTPS error: %s\n", http.errorToString(status).c_str());
+        }
+        http.end();
+        return false;
+    }
+
+    Serial.println("Assistant response received. Reading WAV...");
+    WiFiClient* stream = http.getStreamPtr();
+    uint8_t wavHeader[WAV_HEADER_SIZE];
+    const size_t headerRead = stream->readBytes(
+        reinterpret_cast<char*>(wavHeader), WAV_HEADER_SIZE);
+    if (headerRead != WAV_HEADER_SIZE ||
+        memcmp(wavHeader, "RIFF", 4) != 0 ||
+        memcmp(wavHeader + 8, "WAVE", 4) != 0 ||
+        memcmp(wavHeader + 36, "data", 4) != 0) {
+        Serial.println("ERROR: Unsupported or invalid WAV response header.");
+        http.end();
+        return false;
+    }
+
+    const uint16_t format = readLe16(wavHeader + 20);
+    const uint16_t channels = readLe16(wavHeader + 22);
+    const uint32_t sampleRate = readLe32(wavHeader + 24);
+    const uint16_t bitsPerSample = readLe16(wavHeader + 34);
+    const uint32_t dataBytes = readLe32(wavHeader + 40);
+
+    if (format != 1 || (channels != 1 && channels != 2) ||
+        bitsPerSample != 16 || sampleRate < 8000 || sampleRate > 48000 ||
+        dataBytes == 0 || dataBytes > MAX_RESPONSE_AUDIO_BYTES) {
+        Serial.printf("ERROR: Unsupported WAV format: %u Hz, %u ch, %u bit, %u bytes.\n",
+                      static_cast<unsigned>(sampleRate), channels, bitsPerSample,
+                      static_cast<unsigned>(dataBytes));
+        http.end();
+        return false;
+    }
+
+    uint8_t* audioData = static_cast<uint8_t*>(
+        heap_caps_malloc(dataBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!audioData) {
+        Serial.printf("ERROR: Not enough PSRAM for %u response bytes.\n",
+                      static_cast<unsigned>(dataBytes));
+        http.end();
+        return false;
+    }
+
+    size_t received = 0;
+    while (received < dataBytes) {
+        const size_t chunk = stream->readBytes(
+            reinterpret_cast<char*>(audioData + received),
+            min(static_cast<size_t>(1024), static_cast<size_t>(dataBytes) - received));
+        if (chunk == 0) break;
+        received += chunk;
+    }
+    http.end();
+
+    if (received != dataBytes) {
+        Serial.printf("ERROR: Incomplete audio response (%u/%u bytes).\n",
+                      static_cast<unsigned>(received), static_cast<unsigned>(dataBytes));
+        heap_caps_free(audioData);
+        return false;
+    }
+
+    const size_t inputFrames = dataBytes / (channels * 2);
+    const size_t outputFrames =
+        (inputFrames * SAMPLE_RATE_HZ + sampleRate - 1) / sampleRate;
+    Serial.printf("Reply audio: %u Hz, %u channel(s), %.2f seconds.\n",
+                  static_cast<unsigned>(sampleRate), channels,
+                  static_cast<double>(inputFrames) / sampleRate);
+    Serial.println("Playing assistant reply...");
+
+    size_t outPosition = 0;
+    while (outPosition < outputFrames) {
+        const size_t frames = min(I2S_FRAMES_PER_BUFFER, outputFrames - outPosition);
+        for (size_t i = 0; i < frames; ++i) {
+            const double sourcePos =
+                static_cast<double>(outPosition + i) * sampleRate / SAMPLE_RATE_HZ;
+            size_t index0 = static_cast<size_t>(sourcePos);
+            if (index0 >= inputFrames) index0 = inputFrames - 1;
+            const size_t index1 = min(index0 + 1, inputFrames - 1);
+            const double fraction = sourcePos - index0;
+
+            auto monoAt = [&](size_t index) -> int16_t {
+                const size_t offset = index * channels * 2;
+                const int16_t left = static_cast<int16_t>(readLe16(audioData + offset));
+                if (channels == 1) return left;
+                const int16_t right = static_cast<int16_t>(readLe16(audioData + offset + 2));
+                return static_cast<int16_t>((static_cast<int32_t>(left) + right) / 2);
+            };
+
+            const double a = monoAt(index0);
+            const double b = monoAt(index1);
+            const int16_t sample = static_cast<int16_t>(a + (b - a) * fraction);
+            outputBuffer[i * 2] = sample;
+            outputBuffer[i * 2 + 1] = sample;
+        }
+
+        const size_t bytes = frames * 2 * sizeof(int16_t);
+        const size_t written = audioKit.write(outputBuffer, bytes);
+        if (written != bytes) {
+            Serial.printf("WARNING: I2S wrote %u of %u bytes.\n",
+                          static_cast<unsigned>(written), static_cast<unsigned>(bytes));
+            break;
+        }
+        outPosition += frames;
+    }
+
+    heap_caps_free(audioData);
+    Serial.println("Assistant reply playback finished.");
+    return true;
 }
 
 bool initializeAudio() {
@@ -303,6 +529,9 @@ void loop() {
         delay(25);
         if (digitalRead(KEY_REC) == LOW) {
             recordWhilePressed();
+            if (hasRecording) {
+                uploadRecordingAndPlayReply();
+            }
             delay(150);
             return;
         }
