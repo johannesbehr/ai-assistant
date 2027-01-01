@@ -56,6 +56,8 @@ struct AudioQueueItem {
 QueueHandle_t audioQueue = nullptr;
 volatile bool finalPlaybackDone = false;
 volatile bool audioPlaybackActive = false;
+volatile bool waitAudioTaskRunning = false;
+String waitAudioTaskPath;
 int16_t* recording = nullptr; // Allocated in external PSRAM
 int16_t inputBuffer[I2S_BUFFER_SAMPLES];
 int16_t outputBuffer[I2S_BUFFER_SAMPLES];
@@ -434,6 +436,44 @@ bool downloadAndPlayOpusStream(const String& path) {
                   static_cast<unsigned>(received));
     logTick("OPUS_DOWNLINK_DURATION", startedAt);
     return ok && received == static_cast<size_t>(length);
+}
+
+struct WaitAudioTaskContext {
+    volatile bool done = false;
+    bool ok = false;
+};
+
+WaitAudioTaskContext waitAudioTaskContext;
+
+void waitAudioStreamWorkerTask(void* parameter) {
+    auto* context = static_cast<WaitAudioTaskContext*>(parameter);
+    // downloadAndPlayOpusStream owns and closes its HTTPS/Opus resources before returning.
+    const bool ok = downloadAndPlayOpusStream(waitAudioTaskPath);
+    context->ok = ok;
+    context->done = true;
+    waitAudioTaskRunning = false;
+    vTaskDelete(nullptr);
+}
+
+bool startWaitAudioStream(const String& name) {
+    if (waitAudioTaskRunning) {
+        Serial.printf("WAIT_AUDIO_SKIPPED busy name=%s\\n", name.c_str());
+        return false;
+    }
+    waitAudioTaskPath = String("/voice/wait-sounds/") + name + "/opus-stream";
+    waitAudioTaskContext.done = false;
+    waitAudioTaskContext.ok = false;
+    waitAudioTaskRunning = true;
+    const BaseType_t result = xTaskCreatePinnedToCore(
+        waitAudioStreamWorkerTask, "waitAudio", 16384,
+        &waitAudioTaskContext, 2, nullptr, 0);
+    if (result != pdPASS) {
+        waitAudioTaskRunning = false;
+        Serial.println("ERROR: Could not start wait-audio streaming task.");
+        return false;
+    }
+    Serial.printf("WAIT_AUDIO_STREAM_STARTED name=%s\\n", name.c_str());
+    return true;
 }
 
 bool downloadAudioBuffer(const String& path, uint8_t*& data, size_t& received) {
@@ -991,20 +1031,13 @@ bool uploadRecordingAndPlayReply() {
                       static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
                       static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)));
 
-        // Download wait cues only after poll.end() has closed the first TLS connection.
+        // Stream the cue in a dedicated task while the main task keeps polling the job.
         for (size_t i = 0; i < waitCueCount; ++i) {
             const String& name = waitCueNames[i];
             Serial.printf("[T+%lu ms] WAIT_CUE_EVENT seq=%lu name=%s\n",
                           static_cast<unsigned long>(millis()),
                           static_cast<unsigned long>(lastSequence), name.c_str());
-            uint8_t* waitData = nullptr;
-            size_t waitLength = 0;
-            if (downloadAudioBuffer(String("/voice/wait-sounds/") + name,
-                                    waitData, waitLength)) {
-                if (!queueAudio(waitData, waitLength, false)) {
-                    heap_caps_free(waitData);
-                }
-            }
+            startWaitAudioStream(name);
         }
 
         if (jobStatus == "processing") delay(JOB_POLL_INTERVAL_MS);
@@ -1016,6 +1049,8 @@ bool uploadRecordingAndPlayReply() {
         return false;
     }
 
+    // Let the currently playing wait cue finish before the final reply takes I2S.
+    while (waitAudioTaskRunning) delay(10);
     logTick("JOB_PROCESSING_TOTAL", requestStartedAt);
     logEvent("FINAL_REPLY_DOWNLOAD_BEGIN");
     // Decode and play each Opus packet as it arrives instead of buffering a WAV.
