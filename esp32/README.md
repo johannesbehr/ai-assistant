@@ -76,7 +76,7 @@ Der neue Ablauf ist serverzentriert:
 
 Alle Endpunkte außer `/health` verwenden dieselbe HTTP-Basic-Authentifizierung wie die bisherige Schnittstelle.
 
-Die Warte-Audios werden serverseitig mit Piper erzeugt und im Gateway-Datenverzeichnis `/data/wait-sounds` abgelegt. Dadurch muss der ESP32 weder Sprachmodelle noch Textbausteine oder KI-Logik enthalten. Die Dateien können später bei Bedarf durch kontextabhängig erzeugte Zwischenmeldungen ergänzt werden.
+Der Server verfügt über 50 unterschiedliche deutsche Warteansagen (freundlich, sachlich und gelegentlich humorvoll). Er wählt pro Auftrag zufällig eine Ansage aus und vermeidet Wiederholungen innerhalb desselben Auftrags. Die WAV-Dateien werden serverseitig mit Piper erzeugt und im Gateway-Datenverzeichnis `/data/wait-sounds` abgelegt. Eine Hintergrundroutine ergänzt während längerer Verarbeitung etwa alle zwölf Sekunden eine weitere Ansage. Dadurch muss der ESP32 weder Sprachmodelle noch Textbausteine oder KI-Logik enthalten.
 
 **Streaming-Ausbaustufe:** Der Result-Endpunkt überträgt die fertige WAV-Datei bereits in kleinen HTTP-Blöcken. Die eigentliche Sprachausgabe wird derzeit noch vollständig auf dem Server synthetisiert. Als nächster Schritt soll die Firmware WAV-Daten inkrementell abspielen; anschließend kann auch die TTS-Erzeugung selbst auf echtes Live-Streaming umgestellt werden.
 
@@ -86,6 +86,8 @@ Die Firmware verwendet jetzt `POST /voice/jobs` statt des synchronen `/voice`-Au
 
 - Aufnahme wird als WAV hochgeladen; der Server antwortet mit Job-ID und Session-ID.
 - Die Firmware fragt den Job alle 900 ms ab und spielt neue Warte-Audio-Ereignisse in Sequenzreihenfolge.
+- Der Server wählt aus 50 vorab generierten Warteansagen zufällig aus und ergänzt bei längerer Verarbeitung ungefähr alle zwölf Sekunden eine weitere Ansage.
+- Das Gateway protokolliert die Dauer von Whisper, KI-Aufruf und Piper getrennt, damit Verzögerungen gezielt eingegrenzt werden können.
 - Nach Abschluss lädt sie die Antwort über `/voice/jobs/{job_id}/result/stream`.
 - Warte-Audios werden auf dem Server mit Piper erzeugt und über die authentifizierte Schnittstelle geladen.
 
