@@ -1,0 +1,42 @@
+# Opus uplink protocol (ESP32 to gateway)
+
+Status: gateway receiver implemented; ESP32 sender is the next implementation step.
+
+## Transport
+
+- Method: `POST`
+- Path: `/voice/opus-stream` (under the configured reverse-proxy prefix, currently `/assistant`)
+- Content-Type: `application/octet-stream`
+- Authentication: the same HTTP Basic credentials used by the existing voice endpoints
+- Request body: HTTP streaming body; a known Content-Length is not required.
+
+## Binary framing
+
+The request body is a sequence of records. HTTP transfer chunks and Opus records are independent; a record may be split across any number of HTTP chunks.
+
+Each record is:
+
+1. Two-byte unsigned packet length, big-endian.
+2. Exactly that many bytes containing one Opus packet.
+
+Audio format:
+
+- Opus, mono, 16,000 Hz
+- 20 ms per packet (320 decoded samples)
+- Target bitrate: 24 kbit/s
+- Maximum packet size accepted by the gateway: 1,275 bytes
+- Maximum recording duration: 30 seconds
+
+## Gateway behaviour
+
+The gateway decodes packets incrementally as request bytes arrive, creates a temporary in-memory WAV representation after the final packet, and hands it to the existing asynchronous voice-job pipeline. Existing WAV endpoints and job polling remain unchanged.
+
+Malformed, incomplete, empty, overlong, or unsupported-duration streams are rejected with HTTP 400 or 413.
+
+## Reverse proxy
+
+For genuine live forwarding through nginx, the `/assistant/voice/opus-stream` location must disable request buffering (`proxy_request_buffering off`). Otherwise nginx may buffer the complete request before forwarding it to FastAPI. The ESP32 client implementation and nginx adjustment are intentionally separate follow-up steps.
+
+## Compatibility
+
+This is a new endpoint. The current `/voice`, `/voice/jobs`, and WAV result endpoints remain available and unchanged.
