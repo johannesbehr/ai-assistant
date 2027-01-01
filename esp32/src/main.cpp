@@ -7,7 +7,7 @@
 
 namespace {
 constexpr uint32_t SAMPLE_RATE_HZ = 16000;
-constexpr uint32_t MAX_RECORDING_SECONDS = 2;
+constexpr uint32_t MAX_RECORDING_SECONDS = 30;
 constexpr size_t MAX_RECORDING_SAMPLES =
     SAMPLE_RATE_HZ * MAX_RECORDING_SECONDS;
 constexpr size_t I2S_FRAMES_PER_BUFFER = 256;
@@ -96,7 +96,7 @@ bool initializeAudio() {
                   static_cast<unsigned long>(SAMPLE_RATE_HZ), currentVolume);
     Serial.printf("REC=GPIO%u, PLAY=GPIO%u, VOL-=GPIO%u, VOL+=GPIO%u\n",
                   KEY_REC, KEY_PLAY, KEY_VOLUME_DOWN, KEY_VOLUME_UP);
-    Serial.println("Hold KEY1/REC to record (max. 2 seconds). Press KEY4/PLAY to listen.");
+    Serial.println("Hold KEY1/REC to record (max. 30 seconds). Press KEY4/PLAY to listen.");
     Serial.println("KEY5 lowers and KEY6 raises the volume.");
     return true;
 }
