@@ -457,7 +457,7 @@ void waitAudioStreamWorkerTask(void* parameter) {
 
 bool startWaitAudioStream(const String& name) {
     if (waitAudioTaskRunning) {
-        Serial.printf("WAIT_AUDIO_SKIPPED busy name=%s\\n", name.c_str());
+        Serial.printf("WAIT_AUDIO_SKIPPED busy name=%s\n", name.c_str());
         return false;
     }
     waitAudioTaskPath = String("/voice/wait-sounds/") + name + "/opus-stream";
@@ -472,7 +472,7 @@ bool startWaitAudioStream(const String& name) {
         Serial.println("ERROR: Could not start wait-audio streaming task.");
         return false;
     }
-    Serial.printf("WAIT_AUDIO_STREAM_STARTED name=%s\\n", name.c_str());
+    Serial.printf("WAIT_AUDIO_STREAM_STARTED name=%s\n", name.c_str());
     return true;
 }
 
