@@ -66,6 +66,18 @@ void setLeds(bool statusOn, bool activityOn) {
     digitalWrite(LED_ACTIVITY, activityOn ? LOW : HIGH);
 }
 
+void logTick(const char* label, uint32_t startedAt) {
+    Serial.printf("[T+%lu ms] %-30s duration=%lu ms\n",
+                  static_cast<unsigned long>(millis()),
+                  label,
+                  static_cast<unsigned long>(millis() - startedAt));
+}
+
+void logEvent(const char* label) {
+    Serial.printf("[T+%lu ms] %s\n",
+                  static_cast<unsigned long>(millis()), label);
+}
+
 bool initializeWiFi() {
     Serial.println();
     Serial.println("Connecting to Wi-Fi...");
@@ -188,6 +200,10 @@ uint32_t readLe32(const uint8_t* p) {
 }
 
 bool playWavBuffer(const uint8_t* audioData, size_t totalBytes) {
+    const uint32_t playbackStartedAt = millis();
+    Serial.printf("[T+%lu ms] PLAYBACK_START bytes=%u\n",
+                  static_cast<unsigned long>(playbackStartedAt),
+                  static_cast<unsigned>(totalBytes));
     if (totalBytes <= WAV_HEADER_SIZE ||
         memcmp(audioData, "RIFF", 4) != 0 ||
         memcmp(audioData + 8, "WAVE", 4) != 0 ||
@@ -237,10 +253,14 @@ bool playWavBuffer(const uint8_t* audioData, size_t totalBytes) {
         out += frames;
     }
     setLeds(false, false);
+    logTick("PLAYBACK_FINISHED", playbackStartedAt);
     return true;
 }
 
 bool downloadAudioBuffer(const String& path, uint8_t*& data, size_t& received) {
+    const uint32_t downloadStartedAt = millis();
+    Serial.printf("[T+%lu ms] DOWNLOAD_START %s\n",
+                  static_cast<unsigned long>(downloadStartedAt), path.c_str());
     data = nullptr;
     received = 0;
 
@@ -286,13 +306,18 @@ bool downloadAudioBuffer(const String& path, uint8_t*& data, size_t& received) {
     http.end();
 
     if (received != static_cast<size_t>(length)) {
-        Serial.printf("Incomplete audio download: %u/%d bytes\n",
+        Serial.printf("[T+%lu ms] DOWNLOAD_INCOMPLETE %u/%d bytes\n",
+                      static_cast<unsigned long>(millis()),
                       static_cast<unsigned>(received), length);
         heap_caps_free(data);
         data = nullptr;
         received = 0;
         return false;
     }
+    Serial.printf("[T+%lu ms] DOWNLOAD_DONE bytes=%u ",
+                  static_cast<unsigned long>(millis()),
+                  static_cast<unsigned>(received));
+    logTick("DOWNLOAD_DURATION", downloadStartedAt);
     return true;
 }
 
@@ -311,9 +336,10 @@ void audioPlaybackTask(void* parameter) {
     AudioQueueItem item{};
     for (;;) {
         if (xQueueReceive(audioQueue, &item, portMAX_DELAY) == pdTRUE) {
-            Serial.printf("Audio task: playing %u bytes%s\n",
+            Serial.printf("[T+%lu ms] AUDIO_QUEUE_DEQUEUE bytes=%u%s\n",
+                          static_cast<unsigned long>(millis()),
                           static_cast<unsigned>(item.length),
-                          item.isFinalReply ? " (final reply)" : "");
+                          item.isFinalReply ? " FINAL" : " WAIT");
             const bool ok = playWavBuffer(item.data, item.length);
             heap_caps_free(item.data);
             if (item.isFinalReply) {
@@ -334,6 +360,12 @@ String jsonString(const String& json, const char* key) {
 bool uploadRecordingAndPlayReply() {
     if (!hasRecording || recordedSamples == 0) return false;
 
+    const uint32_t requestStartedAt = millis();
+    logEvent("REQUEST_BEGIN");
+    Serial.printf("[T+%lu ms] RECORDING_AUDIO samples=%u seconds=%.2f\n",
+                  static_cast<unsigned long>(millis()),
+                  static_cast<unsigned>(recordedSamples),
+                  static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
     Serial.println("\nPreparing asynchronous WAV upload...");
     const char* boundary = "----ESP32VoiceAssistantBoundary7MA4YWxk";
     String sessionPart;
@@ -376,6 +408,7 @@ bool uploadRecordingAndPlayReply() {
     pos += wavBytes;
     memcpy(body + pos, suffix.c_str(), suffix.length());
 
+    logTick("UPLOAD_BODY_PREPARED", requestStartedAt);
     WiFiClientSecure client;
     client.setInsecure();
     HTTPClient http;
@@ -389,7 +422,12 @@ bool uploadRecordingAndPlayReply() {
     setLeds(true, true);
     Serial.printf("Uploading %.2f seconds...\n",
                   static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
+    const uint32_t uploadStartedAt = millis();
+    Serial.printf("[T+%lu ms] UPLOAD_START bytes=%u\n",
+                  static_cast<unsigned long>(uploadStartedAt),
+                  static_cast<unsigned>(bodyBytes));
     const int status = http.POST(body, bodyBytes);
+    logTick("UPLOAD_POST_COMPLETE", uploadStartedAt);
     heap_caps_free(body);
     if (status != HTTP_CODE_OK && status != HTTP_CODE_ACCEPTED) {
         Serial.printf("Voice job start failed: HTTP %d\n", status);
@@ -415,7 +453,8 @@ bool uploadRecordingAndPlayReply() {
         return false;
     }
     if (!returnedSession.isEmpty()) conversationSessionId = returnedSession;
-    Serial.printf("Voice job started: %s\n", jobId.c_str());
+    Serial.printf("[T+%lu ms] JOB_ACCEPTED id=%s\n",
+                  static_cast<unsigned long>(millis()), jobId.c_str());
 
     uint32_t lastSequence = 0;
     bool firstWaitPlayed = false;
@@ -434,7 +473,11 @@ bool uploadRecordingAndPlayReply() {
         }
         poll.setTimeout(15000);
         poll.addHeader("Authorization", makeAuthorizationHeader());
+        const uint32_t pollStartedAt = millis();
         const int pollStatus = poll.GET();
+        Serial.printf("[T+%lu ms] JOB_POLL status=%d latency=%lu ms\n",
+                      static_cast<unsigned long>(millis()), pollStatus,
+                      static_cast<unsigned long>(millis() - pollStartedAt));
         if (pollStatus == HTTP_CODE_OK) {
             const String statusJson = poll.getString();
             JsonDocument statusDoc;
@@ -446,7 +489,9 @@ bool uploadRecordingAndPlayReply() {
                     const String name = event["name"] | "";
                     if (sequence > lastSequence && !name.isEmpty()) {
                         lastSequence = sequence;
-                        Serial.printf("Downloading wait cue: %s\n", name.c_str());
+                        Serial.printf("[T+%lu ms] WAIT_CUE_EVENT seq=%lu name=%s\n",
+                                      static_cast<unsigned long>(millis()),
+                                      static_cast<unsigned long>(sequence), name.c_str());
                         uint8_t* waitData = nullptr;
                         size_t waitLength = 0;
                         if (downloadAudioBuffer(String("/voice/wait-sounds/") + name,
@@ -472,7 +517,8 @@ bool uploadRecordingAndPlayReply() {
         return false;
     }
 
-    Serial.println("Downloading final assistant reply while audio task runs...");
+    logTick("JOB_PROCESSING_TOTAL", requestStartedAt);
+    logEvent("FINAL_REPLY_DOWNLOAD_BEGIN");
     uint8_t* resultData = nullptr;
     size_t resultReceived = 0;
     if (!downloadAudioBuffer(String("/voice/jobs/") + jobId + "/result/stream",
@@ -490,6 +536,7 @@ bool uploadRecordingAndPlayReply() {
 
     // The network work is finished. Wait only for the audio task to finish
     // the already queued clips; it has been playing cues during polling/download.
+    logEvent("FINAL_REPLY_QUEUED");
     const uint32_t playbackWaitStarted = millis();
     while (!finalPlaybackDone &&
            static_cast<uint32_t>(millis() - playbackWaitStarted) < JOB_MAX_WAIT_MS) {
@@ -498,6 +545,7 @@ bool uploadRecordingAndPlayReply() {
     setLeds(false, false);
     Serial.println(finalPlaybackDone ? "Assistant reply playback finished." :
                                        "Assistant reply playback timed out.");
+    logTick("REQUEST_TOTAL", requestStartedAt);
     return finalPlaybackDone;
 }
 
@@ -585,8 +633,9 @@ void recordWhilePressed() {
     recordedSamples = 0;
     hasRecording = false;
 
+    const uint32_t recordingStartedAt = millis();
     setLeds(true, false); // LED4: recording
-    Serial.println("Recording...");
+    logEvent("RECORDING_START");
     while (digitalRead(KEY_REC) == LOW &&
            recordedSamples < MAX_RECORDING_SAMPLES) {
         const size_t bytesRead = audioKit.read(inputBuffer, sizeof(inputBuffer));
@@ -610,6 +659,7 @@ void recordWhilePressed() {
     }
 
     hasRecording = recordedSamples > 0;
+    logTick("RECORDING_FINISHED", recordingStartedAt);
     setLeds(false, false);
     Serial.printf("Recording finished: %u samples (%.2f seconds)%s\n",
                   static_cast<unsigned>(recordedSamples),
