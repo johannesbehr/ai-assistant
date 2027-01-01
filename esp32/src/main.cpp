@@ -531,6 +531,32 @@ bool playRecordingOpusTest() {
     return ok;
 }
 
+volatile bool opusLoopbackTaskDone = false;
+volatile bool opusLoopbackTaskOk = false;
+
+void opusLoopbackWorkerTask(void* parameter) {
+    opusLoopbackTaskOk = playRecordingOpusTest();
+    opusLoopbackTaskDone = true;
+    vTaskDelete(nullptr);
+}
+
+void runOpusLoopbackTask() {
+    opusLoopbackTaskDone = false;
+    opusLoopbackTaskOk = false;
+    Serial.println("OPUS_LOOPBACK_TASK_START core=0 stack=32768");
+    const BaseType_t result = xTaskCreatePinnedToCore(
+        opusLoopbackWorkerTask, "opusLoopback", 32768, nullptr, 2, nullptr, 0);
+    if (result != pdPASS) {
+        Serial.println("OPUS_LOOPBACK_TASK_CREATE_FAIL");
+        return;
+    }
+    while (!opusLoopbackTaskDone) {
+        delay(10);
+    }
+    Serial.printf("OPUS_LOOPBACK_TASK_%s\\n",
+                  opusLoopbackTaskOk ? "DONE" : "FAILED");
+}
+
 bool uploadRecordingAndPlayReply() {
     if (!hasRecording || recordedSamples == 0) return false;
 
@@ -960,7 +986,7 @@ void loop() {
     if (digitalRead(KEY_MODE) == LOW) {
         delay(25);
         if (digitalRead(KEY_MODE) == LOW) {
-            playRecordingOpusTest();
+            runOpusLoopbackTask();
             while (digitalRead(KEY_MODE) == LOW) {
                 delay(10);
             }
