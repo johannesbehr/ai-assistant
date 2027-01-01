@@ -30,7 +30,8 @@ constexpr uint8_t VOLUME_STEP_PERCENT = 5;
 // All buttons are active-low. GPIO36 has no internal pull-up.
 constexpr uint8_t KEY_REC = 36;    // KEY1
 constexpr uint8_t KEY_MODE = 13;   // KEY2 (reserved)
-constexpr uint8_t KEY_SET = 19;    // KEY3 (reserved)
+constexpr uint8_t LED_STATUS = 22; // LED4, active-low
+constexpr uint8_t LED_ACTIVITY = 19; // LED5, active-low; KEY3 is unused
 constexpr uint8_t KEY_PLAY = 23;   // KEY4
 constexpr uint8_t KEY_VOLUME_DOWN = 18; // KEY5
 constexpr uint8_t KEY_VOLUME_UP = 5;    // KEY6
@@ -42,6 +43,12 @@ int16_t outputBuffer[I2S_BUFFER_SAMPLES];
 size_t recordedSamples = 0;
 bool hasRecording = false;
 uint8_t currentVolume = INITIAL_VOLUME_PERCENT;
+String conversationSessionId;
+
+void setLeds(bool statusOn, bool activityOn) {
+    digitalWrite(LED_STATUS, statusOn ? LOW : HIGH);
+    digitalWrite(LED_ACTIVITY, activityOn ? LOW : HIGH);
+}
 
 bool initializeWiFi() {
     Serial.println();
@@ -173,7 +180,13 @@ bool uploadRecordingAndPlayReply() {
     Serial.println();
     Serial.println("Preparing WAV upload...");
     const char* boundary = "----ESP32VoiceAssistantBoundary7MA4YWxk";
-    const String prefix = String("--") + boundary +
+    String sessionPart;
+    if (conversationSessionId.length() > 0) {
+        sessionPart = String("--") + boundary +
+            "\r\nContent-Disposition: form-data; name=\"session_id\"\r\n\r\n" +
+            conversationSessionId + "\r\n";
+    }
+    const String prefix = sessionPart + String("--") + boundary +
         "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n"
         "Content-Type: audio/wav\r\n\r\n";
     const String suffix = String("\r\n--") + boundary + "--\r\n";
@@ -227,7 +240,10 @@ bool uploadRecordingAndPlayReply() {
     http.addHeader("Authorization", makeAuthorizationHeader());
     http.addHeader("Content-Type", String("multipart/form-data; boundary=") + boundary);
     http.addHeader("Accept", "audio/wav");
+    const char* responseHeaderNames[] = {"X-Session-ID"};
+    http.collectHeaders(responseHeaderNames, 1);
 
+    setLeds(true, true); // Both LEDs: waiting for gateway / AI response
     Serial.printf("Uploading %.2f seconds (%u bytes)...\n",
                   static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ,
                   static_cast<unsigned>(bodyBytes));
@@ -245,6 +261,14 @@ bool uploadRecordingAndPlayReply() {
         return false;
     }
 
+    const String returnedSessionId = http.header("X-Session-ID");
+    if (returnedSessionId.length() > 0) {
+        conversationSessionId = returnedSessionId;
+        Serial.printf("Conversation session active (%u chars).\n",
+                      static_cast<unsigned>(conversationSessionId.length()));
+    } else {
+        Serial.println("WARNING: Gateway did not return a session ID; context may not persist.");
+    }
     Serial.println("Assistant response received. Reading WAV...");
     WiFiClient* stream = http.getStreamPtr();
     uint8_t wavHeader[WAV_HEADER_SIZE];
@@ -255,6 +279,7 @@ bool uploadRecordingAndPlayReply() {
         memcmp(wavHeader + 8, "WAVE", 4) != 0 ||
         memcmp(wavHeader + 36, "data", 4) != 0) {
         Serial.println("ERROR: Unsupported or invalid WAV response header.");
+        setLeds(false, false);
         http.end();
         return false;
     }
@@ -271,6 +296,7 @@ bool uploadRecordingAndPlayReply() {
         Serial.printf("ERROR: Unsupported WAV format: %u Hz, %u ch, %u bit, %u bytes.\n",
                       static_cast<unsigned>(sampleRate), channels, bitsPerSample,
                       static_cast<unsigned>(dataBytes));
+        setLeds(false, false);
         http.end();
         return false;
     }
@@ -280,6 +306,7 @@ bool uploadRecordingAndPlayReply() {
     if (!audioData) {
         Serial.printf("ERROR: Not enough PSRAM for %u response bytes.\n",
                       static_cast<unsigned>(dataBytes));
+        setLeds(false, false);
         http.end();
         return false;
     }
@@ -298,6 +325,7 @@ bool uploadRecordingAndPlayReply() {
         Serial.printf("ERROR: Incomplete audio response (%u/%u bytes).\n",
                       static_cast<unsigned>(received), static_cast<unsigned>(dataBytes));
         heap_caps_free(audioData);
+        setLeds(false, false);
         return false;
     }
 
@@ -310,6 +338,7 @@ bool uploadRecordingAndPlayReply() {
     Serial.printf("Reply audio: %u Hz, %u channel(s), %.2f seconds.\n",
                   static_cast<unsigned>(sampleRate), channels,
                   static_cast<double>(inputFrames) / sampleRate);
+    setLeds(false, true); // LED5: assistant is speaking
     Serial.println("Playing assistant reply...");
 
     size_t outPosition = 0;
@@ -349,6 +378,7 @@ bool uploadRecordingAndPlayReply() {
     }
 
     heap_caps_free(audioData);
+    setLeds(false, false);
     Serial.println("Assistant reply playback finished.");
     return true;
 }
@@ -411,7 +441,6 @@ bool initializeAudio() {
     pinMode(KEY_VOLUME_DOWN, INPUT_PULLUP);
     pinMode(KEY_VOLUME_UP, INPUT_PULLUP);
     pinMode(KEY_MODE, INPUT_PULLUP);
-    pinMode(KEY_SET, INPUT_PULLUP);
 
     Serial.printf("Audio ready: %lu Hz, volume %u%%\n",
                   static_cast<unsigned long>(SAMPLE_RATE_HZ), currentVolume);
@@ -419,6 +448,7 @@ bool initializeAudio() {
                   KEY_REC, KEY_PLAY, KEY_VOLUME_DOWN, KEY_VOLUME_UP);
     Serial.println("Hold KEY1/REC to record (max. 30 seconds). Press KEY4/PLAY to listen.");
     Serial.println("KEY5 lowers and KEY6 raises the volume.");
+    Serial.println("LED4: recording / LED4+LED5: assistant thinking / LED5: speaking.");
     return true;
 }
 
@@ -437,6 +467,7 @@ void recordWhilePressed() {
     recordedSamples = 0;
     hasRecording = false;
 
+    setLeds(true, false); // LED4: recording
     Serial.println("Recording...");
     while (digitalRead(KEY_REC) == LOW &&
            recordedSamples < MAX_RECORDING_SAMPLES) {
@@ -461,6 +492,7 @@ void recordWhilePressed() {
     }
 
     hasRecording = recordedSamples > 0;
+    setLeds(false, false);
     Serial.printf("Recording finished: %u samples (%.2f seconds)%s\n",
                   static_cast<unsigned>(recordedSamples),
                   static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ,
@@ -505,6 +537,9 @@ void playRecording() {
 
 void setup() {
     Serial.begin(115200);
+    pinMode(LED_STATUS, OUTPUT);
+    pinMode(LED_ACTIVITY, OUTPUT);
+    setLeds(false, false);
     delay(500);
 
     Serial.println();
@@ -514,7 +549,9 @@ void setup() {
     Serial.printf("Codec: %s\n", board_config::CODEC_NAME);
     Serial.println("========================================");
 
+    setLeds(true, true); // Both LEDs while connecting to Wi-Fi
     const bool wifiConnected = initializeWiFi();
+    setLeds(false, false);
     if (wifiConnected) {
         testAssistantGateway();
     }
