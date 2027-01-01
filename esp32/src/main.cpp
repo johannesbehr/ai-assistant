@@ -406,6 +406,121 @@ String jsonString(const String& json, const char* key) {
     return String(doc[key] | "");
 }
 
+bool playRecordingOpusTest() {
+    if (!hasRecording || recordedSamples == 0) {
+        Serial.println("No recording available. Hold KEY1/REC first.");
+        return false;
+    }
+
+    const uint32_t startedAt = millis();
+    int encoderError = OPUS_OK;
+    int decoderError = OPUS_OK;
+    OpusEncoder* encoder = opus_encoder_create(
+        SAMPLE_RATE_HZ, 1, OPUS_APPLICATION_VOIP, &encoderError);
+    OpusDecoder* decoder = opus_decoder_create(
+        SAMPLE_RATE_HZ, 1, &decoderError);
+
+    if (!encoder || !decoder ||
+        encoderError != OPUS_OK || decoderError != OPUS_OK) {
+        Serial.printf("OPUS_LOOPBACK_INIT_FAIL encoder=%d decoder=%d\n",
+                      encoderError, decoderError);
+        if (encoder) opus_encoder_destroy(encoder);
+        if (decoder) opus_decoder_destroy(decoder);
+        return false;
+    }
+
+    opus_encoder_ctl(encoder, OPUS_SET_BITRATE(24000));
+    opus_encoder_ctl(encoder, OPUS_SET_COMPLEXITY(5));
+    opus_encoder_ctl(encoder, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+
+    constexpr size_t OPUS_FRAME_SAMPLES = 320; // 20 ms at 16 kHz
+    int16_t inputFrame[OPUS_FRAME_SAMPLES];
+    int16_t decodedFrame[OPUS_FRAME_SAMPLES];
+    uint8_t packet[1276];
+    size_t encodedTotal = 0;
+    size_t framesEncoded = 0;
+    size_t position = 0;
+    bool ok = true;
+
+    Serial.printf("[T+%lu ms] OPUS_LOOPBACK_START samples=%u frame_ms=20 bitrate=24000\n",
+                  static_cast<unsigned long>(millis()),
+                  static_cast<unsigned>(recordedSamples));
+    setLeds(false, true);
+
+    while (position < recordedSamples) {
+        const size_t remaining = recordedSamples - position;
+        const size_t validSamples = min(OPUS_FRAME_SAMPLES, remaining);
+        memcpy(inputFrame, recording + position, validSamples * sizeof(int16_t));
+        if (validSamples < OPUS_FRAME_SAMPLES) {
+            memset(inputFrame + validSamples, 0,
+                   (OPUS_FRAME_SAMPLES - validSamples) * sizeof(int16_t));
+        }
+
+        const int packetBytes = opus_encode(
+            encoder, inputFrame, OPUS_FRAME_SAMPLES, packet, sizeof(packet));
+        if (packetBytes <= 0) {
+            Serial.printf("OPUS_LOOPBACK_ENCODE_FAIL code=%d frame=%u\n",
+                          packetBytes, static_cast<unsigned>(framesEncoded));
+            ok = false;
+            break;
+        }
+
+        const int decodedSamples = opus_decode(
+            decoder, packet, packetBytes, decodedFrame,
+            OPUS_FRAME_SAMPLES, 0);
+        if (decodedSamples != static_cast<int>(OPUS_FRAME_SAMPLES)) {
+            Serial.printf("OPUS_LOOPBACK_DECODE_FAIL code=%d frame=%u\n",
+                          decodedSamples, static_cast<unsigned>(framesEncoded));
+            ok = false;
+            break;
+        }
+
+        encodedTotal += static_cast<size_t>(packetBytes);
+        ++framesEncoded;
+
+        // Feed decoded PCM directly to I2S. No WAV container or file is used.
+        size_t outputPosition = 0;
+        const size_t samplesToPlay = min(validSamples,
+                                         static_cast<size_t>(decodedSamples));
+        while (outputPosition < samplesToPlay) {
+            const size_t frames = min(I2S_FRAMES_PER_BUFFER,
+                                      samplesToPlay - outputPosition);
+            for (size_t i = 0; i < frames; ++i) {
+                const int16_t sample = decodedFrame[outputPosition + i];
+                outputBuffer[i * 2] = sample;
+                outputBuffer[i * 2 + 1] = sample;
+            }
+            const size_t bytes = frames * 2 * sizeof(int16_t);
+            if (audioKit.write(outputBuffer, bytes) != bytes) {
+                Serial.println("OPUS_LOOPBACK_I2S_WRITE_FAIL");
+                ok = false;
+                break;
+            }
+            outputPosition += frames;
+        }
+        if (!ok) break;
+        position += validSamples;
+    }
+
+    setLeds(false, false);
+    opus_encoder_destroy(encoder);
+    opus_decoder_destroy(decoder);
+
+    const uint32_t elapsed = millis() - startedAt;
+    const size_t rawBytes = recordedSamples * sizeof(int16_t);
+    Serial.printf(
+        "[T+%lu ms] OPUS_LOOPBACK_%s frames=%u raw_bytes=%u opus_bytes=%u "
+        "ratio=%.2f%% duration=%lu ms\n",
+        static_cast<unsigned long>(millis()),
+        ok ? "PASS" : "FAIL",
+        static_cast<unsigned>(framesEncoded),
+        static_cast<unsigned>(rawBytes),
+        static_cast<unsigned>(encodedTotal),
+        rawBytes ? (100.0 * encodedTotal / rawBytes) : 0.0,
+        static_cast<unsigned long>(elapsed));
+    return ok;
+}
+
 bool uploadRecordingAndPlayReply() {
     if (!hasRecording || recordedSamples == 0) return false;
 
@@ -662,6 +777,7 @@ bool initializeAudio() {
     Serial.printf("REC=GPIO%u, PLAY=GPIO%u, VOL-=GPIO%u, VOL+=GPIO%u\n",
                   KEY_REC, KEY_PLAY, KEY_VOLUME_DOWN, KEY_VOLUME_UP);
     Serial.println("Hold KEY1/REC to record (max. 30 seconds). Press KEY4/PLAY to listen.");
+    Serial.println("KEY2 plays the last recording through the Opus encode/decode loopback.");
     Serial.println("KEY5 lowers and KEY6 raises the volume.");
     Serial.println("LED4: recording / LED4+LED5: assistant thinking / LED5: speaking.");
     return true;
@@ -825,6 +941,17 @@ void loop() {
         if (digitalRead(KEY_PLAY) == LOW) {
             playRecording();
             while (digitalRead(KEY_PLAY) == LOW) {
+                delay(10);
+            }
+            delay(100);
+        }
+    }
+
+    if (digitalRead(KEY_MODE) == LOW) {
+        delay(25);
+        if (digitalRead(KEY_MODE) == LOW) {
+            playRecordingOpusTest();
+            while (digitalRead(KEY_MODE) == LOW) {
                 delay(10);
             }
             delay(100);
