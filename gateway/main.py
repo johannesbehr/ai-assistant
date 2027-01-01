@@ -4,6 +4,9 @@ import uuid
 import base64
 import hmac
 import tempfile
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import httpx
@@ -23,10 +26,118 @@ ADMIN_FILE = Path("/app/admin.html")
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
 SYSTEM_PROMPT = """
-Du bist mein persönlicher Sprachassistent.
-Antworte auf Deutsch, freundlich, verständlich und möglichst knapp.
-Deine Antworten sollen sich gut zum Vorlesen eignen.
+Du bist mein persönlicher deutschsprachiger Sprachassistent.
+Antworte freundlich, verständlich und möglichst knapp. Deine Antworten sollen sich gut zum Vorlesen eignen.
+Dein fester Standort ist Braunschweig-Ölper in Deutschland. Verwende diesen Standort für Wetter- und lokale Informationsfragen, sofern der Benutzer keinen anderen Ort nennt.
+Nutze die verfügbaren Werkzeuge, wenn aktuelle Informationen benötigt werden. Erfinde niemals Wetterdaten, Nachrichten oder aktuelle Uhrzeiten. Fasse Nachrichten in eigenen Worten zusammen und nenne auf Wunsch Quelle und Titel.
 """
+
+LOCAL_TIMEZONE = ZoneInfo(os.getenv("ASSISTANT_TIMEZONE", "Europe/Berlin"))
+LOCATION_NAME = os.getenv("ASSISTANT_LOCATION", "Braunschweig-Ölper")
+WEATHER_LATITUDE = float(os.getenv("WEATHER_LATITUDE", "52.292"))
+WEATHER_LONGITUDE = float(os.getenv("WEATHER_LONGITUDE", "10.493"))
+NEWS_FEED_URL = os.getenv("NEWS_FEED_URL", "https://www.tagesschau.de/infoservices/alle-meldungen-100~rss2.xml")
+
+TOOLS = [
+    {"type": "function", "function": {"name": "get_datetime", "description": "Liefert aktuelles Datum, Uhrzeit und Wochentag in Europe/Berlin.", "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {"name": "get_weather", "description": "Liefert aktuelles Wetter und Vorhersage für Braunschweig-Ölper.", "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {"name": "get_news", "description": "Liefert aktuelle Nachrichten-Schlagzeilen der Tagesschau. Ressort optional.", "parameters": {"type": "object", "properties": {"section": {"type": "string", "enum": ["all", "inland", "ausland", "wirtschaft", "wissen"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 5}}, "required": []}}}
+]
+
+NEWS_FEEDS = {
+    "all": NEWS_FEED_URL,
+    "inland": "https://www.tagesschau.de/inland/index~rss2.xml",
+    "ausland": "https://www.tagesschau.de/ausland/index~rss2.xml",
+    "wirtschaft": "https://www.tagesschau.de/wirtschaft/index~rss2.xml",
+    "wissen": "https://www.tagesschau.de/wissen/index~rss2.xml"
+}
+
+WEATHER_CODES = {
+    0: "klarer Himmel", 1: "überwiegend klar", 2: "teilweise bewölkt", 3: "bedeckt",
+    45: "Nebel", 48: "Nebel mit Reifbildung", 51: "leichter Nieselregen",
+    53: "mäßiger Nieselregen", 55: "starker Nieselregen", 56: "gefrierender Nieselregen",
+    57: "starker gefrierender Nieselregen", 61: "leichter Regen", 63: "mäßiger Regen",
+    65: "starker Regen", 66: "leichter gefrierender Regen", 67: "starker gefrierender Regen",
+    71: "leichter Schneefall", 73: "mäßiger Schneefall", 75: "starker Schneefall",
+    77: "Schneegriesel", 80: "leichte Regenschauer", 81: "mäßige Regenschauer",
+    82: "starke Regenschauer", 85: "leichte Schneeschauer", 86: "starke Schneeschauer",
+    95: "Gewitter", 96: "Gewitter mit leichtem Hagel", 99: "Gewitter mit starkem Hagel"
+}
+
+
+def tool_get_datetime():
+    now = datetime.now(LOCAL_TIMEZONE)
+    weekdays = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+    return {"location": LOCATION_NAME, "timezone": str(LOCAL_TIMEZONE),
+            "date": now.strftime("%d.%m.%Y"), "weekday": weekdays[now.weekday()],
+            "time": now.strftime("%H:%M:%S"), "iso": now.isoformat()}
+
+
+def tool_get_weather():
+    params = {
+        "latitude": WEATHER_LATITUDE, "longitude": WEATHER_LONGITUDE,
+        "timezone": "Europe/Berlin",
+        "current": "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m,wind_gusts_10m",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset",
+        "forecast_days": 2
+    }
+    with httpx.Client(timeout=15) as http:
+        response = http.get("https://api.open-meteo.com/v1/forecast", params=params)
+        response.raise_for_status()
+        data = response.json()
+    current, daily = data.get("current", {}), data.get("daily", {})
+    forecast = []
+    for i, day in enumerate(daily.get("time", [])):
+        code = daily.get("weather_code", [None])[i]
+        forecast.append({
+            "date": day, "condition": WEATHER_CODES.get(code, "unbekannt"),
+            "temperature_min_c": daily.get("temperature_2m_min", [None])[i],
+            "temperature_max_c": daily.get("temperature_2m_max", [None])[i],
+            "precipitation_probability_max_percent": daily.get("precipitation_probability_max", [None])[i],
+            "sunrise": daily.get("sunrise", [None])[i], "sunset": daily.get("sunset", [None])[i]
+        })
+    return {
+        "location": LOCATION_NAME, "source": "Open-Meteo", "observed_at": current.get("time"),
+        "current": {
+            "temperature_c": current.get("temperature_2m"),
+            "feels_like_c": current.get("apparent_temperature"),
+            "condition": WEATHER_CODES.get(current.get("weather_code"), "unbekannt"),
+            "humidity_percent": current.get("relative_humidity_2m"),
+            "precipitation_mm": current.get("precipitation"),
+            "wind_speed_kmh": current.get("wind_speed_10m"),
+            "wind_gusts_kmh": current.get("wind_gusts_10m")
+        }, "forecast": forecast
+    }
+
+
+def tool_get_news(arguments):
+    section = arguments.get("section", "all")
+    limit = max(1, min(int(arguments.get("limit", 5)), 5))
+    url = NEWS_FEEDS.get(section, NEWS_FEEDS["all"])
+    with httpx.Client(timeout=15, follow_redirects=True, headers={"User-Agent": "AI-Assistant/1.0"}) as http:
+        response = http.get(url)
+        response.raise_for_status()
+    root = ET.fromstring(response.content)
+    items = []
+    for item in root.findall(".//item")[:limit]:
+        title = item.findtext("title", default="").strip()
+        if title:
+            items.append({
+                "title": title, "summary": item.findtext("description", default="").strip()[:700],
+                "published": item.findtext("pubDate", default="").strip(),
+                "url": item.findtext("link", default="").strip(), "source": "tagesschau.de"
+            })
+    return {"source": "tagesschau.de", "section": section, "count": len(items), "items": items}
+
+
+def execute_tool(name, arguments):
+    if name == "get_datetime":
+        return tool_get_datetime()
+    if name == "get_weather":
+        return tool_get_weather()
+    if name == "get_news":
+        return tool_get_news(arguments)
+    return {"error": "Unbekanntes Werkzeug: " + name}
 
 sessions = {}
 security = HTTPBasic()
@@ -106,41 +217,55 @@ def get_client(config):
 
 def ask_ai(text, session_id):
     config = read_config()
-    history = sessions.setdefault(session_id, [
-        {"role": "system", "content": SYSTEM_PROMPT}
-    ])
-
+    history = sessions.setdefault(session_id, [{"role": "system", "content": SYSTEM_PROMPT}])
+    now = datetime.now(LOCAL_TIMEZONE)
+    context = f"\n\nAktueller lokaler Zeitpunkt: {now.strftime('%A, %d.%m.%Y, %H:%M:%S')} ({LOCAL_TIMEZONE}). Standort: {LOCATION_NAME}."
+    history[0]["content"] = SYSTEM_PROMPT + context
     history.append({"role": "user", "content": text})
 
     try:
         client = get_client(config)
-        result = client.chat.completions.create(
-            model=config["model"],
-            messages=history,
-            max_tokens=800
-        )
+        for _ in range(4):
+            result = client.chat.completions.create(
+                model=config["model"], messages=history, tools=TOOLS,
+                tool_choice="auto", max_tokens=800
+            )
+            message = result.choices[0].message
+            if not message.tool_calls:
+                answer = (message.content or "").strip()
+                history.append({"role": "assistant", "content": answer})
+                if len(history) > 25:
+                    history[:] = [history[0]] + history[-24:]
+                return answer
 
-        answer = result.choices[0].message.content or ""
-        answer = answer.strip()
+            history.append(message.model_dump(exclude_none=True))
+            for call in message.tool_calls:
+                try:
+                    args = json.loads(call.function.arguments or "{}")
+                    value = execute_tool(call.function.name, args)
+                except Exception as tool_error:
+                    value = {"error": f"Werkzeug {call.function.name} fehlgeschlagen: {str(tool_error)[:500]}"}
+                history.append({
+                    "role": "tool", "tool_call_id": call.id,
+                    "content": json.dumps(value, ensure_ascii=False)
+                })
 
+        result = client.chat.completions.create(model=config["model"], messages=history, max_tokens=800)
+        answer = (result.choices[0].message.content or "").strip()
         history.append({"role": "assistant", "content": answer})
-
-        if len(history) > 21:
-            history[:] = [history[0]] + history[-20:]
-
+        if len(history) > 25:
+            history[:] = [history[0]] + history[-24:]
         return answer
 
     except Exception as error:
-        history.pop()
+        while history and history[-1].get("role") != "assistant":
+            history.pop()
         print(
-            f"KI-FEHLER: Provider={config.get('provider')} "
-            f"Modell={config.get('model')} "
-            f"Typ={type(error).__name__} "
-            f"Details={str(error)[:2000]}",
+            f"KI-FEHLER: Provider={config.get('provider')} Modell={config.get('model')} "
+            f"Typ={type(error).__name__} Details={str(error)[:2000]}",
             flush=True
         )
         raise
-
 
 def synthesize(text):
     with httpx.Client(timeout=120) as http:
