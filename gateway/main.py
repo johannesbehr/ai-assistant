@@ -30,7 +30,13 @@ SYSTEM_PROMPT = """
 Du bist mein persönlicher deutschsprachiger Sprachassistent.
 Antworte freundlich, verständlich und möglichst knapp. Deine Antworten sollen sich gut zum Vorlesen eignen.
 Dein fester Standort ist Braunschweig-Ölper in Deutschland. Verwende diesen Standort für Wetter- und lokale Informationsfragen, sofern der Benutzer keinen anderen Ort nennt.
-Nutze die verfügbaren Werkzeuge, wenn aktuelle Informationen benötigt werden. Erfinde niemals Wetterdaten, Nachrichten oder aktuelle Uhrzeiten. Fasse Nachrichten in eigenen Worten zusammen und nenne die Quelle Tagesschau.de. Kennzeichne Wetterdaten als Daten von Open-Meteo.
+Werkzeugregeln:
+- Wenn der Benutzer nach der aktuellen Uhrzeit, dem heutigen Datum oder Wochentag fragt, MUSST du zuerst get_datetime aufrufen. Antworte niemals mit einer geschätzten Uhrzeit und verwende niemals Platzhalter wie "[aktuelle Uhrzeit einfügen]".
+- Wenn der Benutzer nach aktuellem Wetter oder einer Wettervorhersage fragt, MUSST du get_weather aufrufen.
+- Wenn der Benutzer nach aktuellen Nachrichten oder Schlagzeilen fragt, MUSST du get_news aufrufen.
+- Antworte erst, nachdem du das Werkzeugergebnis erhalten hast. Behaupte niemals, ein Werkzeug aufgerufen zu haben, wenn kein strukturiertes Werkzeugergebnis vorliegt.
+- Für allgemeine Fragen, Smalltalk und Gesprächsbezüge ohne aktuelle externe Daten antworte normal ohne Werkzeugaufruf.
+Fasse Nachrichten in eigenen Worten zusammen und nenne die Quelle Tagesschau.de. Kennzeichne Wetterdaten als Daten von Open-Meteo.
 """
 
 LOCAL_TIMEZONE = ZoneInfo(os.getenv("ASSISTANT_TIMEZONE", "Europe/Berlin"))
@@ -40,9 +46,9 @@ WEATHER_LONGITUDE = float(os.getenv("WEATHER_LONGITUDE", "10.497067"))
 NEWS_FEED_URL = os.getenv("NEWS_FEED_URL", "https://www.tagesschau.de/infoservices/alle-meldungen-100~rss2.xml")
 
 TOOLS = [
-    {"type": "function", "function": {"name": "get_datetime", "description": "Liefert aktuelles Datum, Uhrzeit und Wochentag in Europe/Berlin.", "parameters": {"type": "object", "properties": {}, "required": []}}},
-    {"type": "function", "function": {"name": "get_weather", "description": "Liefert aktuelles Wetter und Vorhersage für Braunschweig-Ölper.", "parameters": {"type": "object", "properties": {}, "required": []}}},
-    {"type": "function", "function": {"name": "get_news", "description": "Liefert aktuelle Nachrichten-Schlagzeilen der Tagesschau. Ressort optional.", "parameters": {"type": "object", "properties": {"section": {"type": "string", "enum": ["all", "inland", "ausland", "wirtschaft", "wissen"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 5}}, "required": []}}}
+    {"type": "function", "function": {"name": "get_datetime", "description": "MUSS aufgerufen werden, sobald der Benutzer nach aktueller Uhrzeit, heutigem Datum oder Wochentag fragt. Liefert die tatsächlichen aktuellen Werte in Europe/Berlin; niemals schätzen.", "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {"name": "get_weather", "description": "MUSS aufgerufen werden, sobald der Benutzer nach aktuellem Wetter oder einer Wettervorhersage für Braunschweig-Ölper fragt. Liefert Live-Daten von Open-Meteo.", "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {"name": "get_news", "description": "MUSS aufgerufen werden, sobald der Benutzer nach aktuellen Nachrichten, Schlagzeilen oder aktuellen Entwicklungen fragt. Liefert aktuelle Tagesschau-RSS-Meldungen. Ressort optional.", "parameters": {"type": "object", "properties": {"section": {"type": "string", "enum": ["all", "inland", "ausland", "wirtschaft", "wissen"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 5}}, "required": []}}}
 ]
 
 NEWS_FEEDS = {
@@ -216,35 +222,6 @@ def get_client(config):
     raise HTTPException(status_code=400, detail="Unbekannter Provider")
 
 
-def is_datetime_question(text):
-    normalized = text.lower().strip()
-    normalized = re.sub(r"[?!.,;:]+$", "", normalized)
-    patterns = [
-        r"^(wie spät ist es|wie viel uhr ist es)( gerade| jetzt| aktuell)?$",
-        r"^(sag|sage) mir (bitte )?die uhrzeit$",
-        r"^(welches|was für ein) datum haben wir( heute)?$",
-        r"^welcher wochentag ist (heute|morgen)$",
-        r"^welchen tag haben wir( heute)?$",
-        r"^wie ist das heutige datum$"
-    ]
-    return any(re.match(pattern, normalized) for pattern in patterns)
-
-
-def direct_datetime_answer(text):
-    value = tool_get_datetime()
-    normalized = text.lower()
-    if "morgen" in normalized:
-        from datetime import timedelta
-        tomorrow = datetime.now(LOCAL_TIMEZONE) + timedelta(days=1)
-        weekdays = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
-        return f"Morgen ist {weekdays[tomorrow.weekday()]}, der {tomorrow.strftime('%d.%m.%Y')}."
-    if "wochentag" in normalized or "welchen tag" in normalized:
-        return f"Heute ist {value['weekday']}."
-    if "datum" in normalized or "welches datum" in normalized:
-        return f"Heute ist {value['weekday']}, der {value['date']}."
-    return f"Es ist {value['time'][:5]} Uhr."
-
-
 def ask_ai(text, session_id):
     # Datum und Uhrzeit deterministisch beantworten. Kein LLM-Aufruf nötig.
     if is_datetime_question(text):
@@ -271,6 +248,12 @@ def ask_ai(text, session_id):
             )
             message = result.choices[0].message
             if not message.tool_calls:
+                print(
+                    f"TOOL-DEBUG: Modell={config.get('model')} "
+                    f"finish_reason={result.choices[0].finish_reason} "
+                    f"tool_calls=0 content={(message.content or '')[:500]!r}",
+                    flush=True
+                )
                 answer = (message.content or "").strip()
                 history.append({"role": "assistant", "content": answer})
                 if len(history) > 25:
@@ -280,6 +263,11 @@ def ask_ai(text, session_id):
                     history[:] = [history[0]] + recent
                 return answer
 
+            print(
+                f"TOOL-DEBUG: Modell={config.get('model')} "
+                f"tool_calls={[call.function.name for call in message.tool_calls]}",
+                flush=True
+            )
             history.append(message.model_dump(exclude_none=True))
             for call in message.tool_calls:
                 try:
