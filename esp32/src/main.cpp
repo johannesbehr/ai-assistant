@@ -761,7 +761,9 @@ void setup() {
 
     Serial.println();
     Serial.println("========================================");
-    Serial.println("AI Voice Assistant - ESP32 Parrot Test");
+    Serial.println("AI Voice Assistant - ESP32");
+    Serial.println("Firmware: 0.2.0-opus-test");
+    Serial.println("Audio: WAV legacy + Opus codec self-test");
     Serial.printf("Board: %s\n", board_config::BOARD_NAME);
     Serial.printf("Codec: %s\n", board_config::CODEC_NAME);
     Serial.println("========================================");
@@ -774,7 +776,7 @@ void setup() {
     }
 
     if (!initializeAudio()) {
-        Serial.println("Parrot test halted. Check the serial log.");
+        Serial.println("Firmware halted. Check the serial log.");
         while (true) {
             delay(1000);
         }
