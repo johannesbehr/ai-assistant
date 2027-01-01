@@ -302,8 +302,11 @@ bool uploadRecordingAndPlayReply() {
     }
 
     const size_t inputFrames = dataBytes / (channels * 2);
-    const size_t outputFrames =
-        (inputFrames * SAMPLE_RATE_HZ + sampleRate - 1) / sampleRate;
+    // Use 64-bit arithmetic: inputFrames * SAMPLE_RATE_HZ can exceed
+    // 32-bit size_t on the ESP32 for longer assistant replies.
+    const size_t outputFrames = static_cast<size_t>(
+        (static_cast<uint64_t>(inputFrames) * SAMPLE_RATE_HZ + sampleRate - 1) /
+        sampleRate);
     Serial.printf("Reply audio: %u Hz, %u channel(s), %.2f seconds.\n",
                   static_cast<unsigned>(sampleRate), channels,
                   static_cast<double>(inputFrames) / sampleRate);
