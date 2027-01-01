@@ -7,6 +7,9 @@
 #include <mbedtls/base64.h>
 #include <cstring>
 #include <ArduinoJson.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
 
 #include "secrets.h"
 
@@ -21,6 +24,7 @@ constexpr uint32_t JOB_POLL_INTERVAL_MS = 900;
 constexpr uint32_t JOB_MAX_WAIT_MS = 240000;
 constexpr size_t WAV_HEADER_SIZE = 44;
 constexpr size_t MAX_RESPONSE_AUDIO_BYTES = 2 * 1024 * 1024;
+constexpr UBaseType_t AUDIO_QUEUE_LENGTH = 4;
 constexpr uint32_t MAX_RECORDING_SECONDS = 30;
 constexpr size_t MAX_RECORDING_SAMPLES =
     SAMPLE_RATE_HZ * MAX_RECORDING_SECONDS;
@@ -40,6 +44,15 @@ constexpr uint8_t KEY_VOLUME_DOWN = 18; // KEY5
 constexpr uint8_t KEY_VOLUME_UP = 5;    // KEY6
 
 AudioKit audioKit;
+
+struct AudioQueueItem {
+    uint8_t* data;
+    size_t length;
+    bool isFinalReply;
+};
+
+QueueHandle_t audioQueue = nullptr;
+volatile bool finalPlaybackDone = false;
 int16_t* recording = nullptr; // Allocated in external PSRAM
 int16_t inputBuffer[I2S_BUFFER_SAMPLES];
 int16_t outputBuffer[I2S_BUFFER_SAMPLES];
@@ -227,7 +240,10 @@ bool playWavBuffer(const uint8_t* audioData, size_t totalBytes) {
     return true;
 }
 
-bool getAudioAndPlay(const String& path) {
+bool downloadAudioBuffer(const String& path, uint8_t*& data, size_t& received) {
+    data = nullptr;
+    received = 0;
+
     WiFiClientSecure client;
     client.setInsecure();
     HTTPClient http;
@@ -248,15 +264,16 @@ bool getAudioAndPlay(const String& path) {
         http.end();
         return false;
     }
-    uint8_t* data = static_cast<uint8_t*>(
+
+    data = static_cast<uint8_t*>(
         heap_caps_malloc(static_cast<size_t>(length), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!data) {
         Serial.println("Not enough PSRAM for audio.");
         http.end();
         return false;
     }
+
     WiFiClient* stream = http.getStreamPtr();
-    size_t received = 0;
     const uint32_t started = millis();
     while (received < static_cast<size_t>(length) &&
            static_cast<uint32_t>(millis() - started) < API_TIMEOUT_MS) {
@@ -267,10 +284,45 @@ bool getAudioAndPlay(const String& path) {
         received += count;
     }
     http.end();
-    const bool ok = received == static_cast<size_t>(length) &&
-                    playWavBuffer(data, received);
-    heap_caps_free(data);
-    return ok;
+
+    if (received != static_cast<size_t>(length)) {
+        Serial.printf("Incomplete audio download: %u/%d bytes\n",
+                      static_cast<unsigned>(received), length);
+        heap_caps_free(data);
+        data = nullptr;
+        received = 0;
+        return false;
+    }
+    return true;
+}
+
+bool queueAudio(uint8_t* data, size_t length, bool isFinalReply) {
+    if (!audioQueue || !data || length == 0) return false;
+    AudioQueueItem item{data, length, isFinalReply};
+    const TickType_t wait = isFinalReply ? pdMS_TO_TICKS(30000) : 0;
+    if (xQueueSend(audioQueue, &item, wait) != pdTRUE) {
+        Serial.println("Audio queue full; dropping wait cue.");
+        return false;
+    }
+    return true;
+}
+
+void audioPlaybackTask(void* parameter) {
+    AudioQueueItem item{};
+    for (;;) {
+        if (xQueueReceive(audioQueue, &item, portMAX_DELAY) == pdTRUE) {
+            Serial.printf("Audio task: playing %u bytes%s\n",
+                          static_cast<unsigned>(item.length),
+                          item.isFinalReply ? " (final reply)" : "");
+            const bool ok = playWavBuffer(item.data, item.length);
+            heap_caps_free(item.data);
+            if (item.isFinalReply) {
+                Serial.println(ok ? "Audio task: final reply finished." :
+                                    "Audio task: final reply playback failed.");
+                finalPlaybackDone = true;
+            }
+        }
+    }
 }
 
 String jsonString(const String& json, const char* key) {
@@ -394,8 +446,15 @@ bool uploadRecordingAndPlayReply() {
                     const String name = event["name"] | "";
                     if (sequence > lastSequence && !name.isEmpty()) {
                         lastSequence = sequence;
-                        Serial.printf("Playing wait cue: %s\n", name.c_str());
-                        getAudioAndPlay(String("/voice/wait-sounds/") + name);
+                        Serial.printf("Downloading wait cue: %s\n", name.c_str());
+                        uint8_t* waitData = nullptr;
+                        size_t waitLength = 0;
+                        if (downloadAudioBuffer(String("/voice/wait-sounds/") + name,
+                                                waitData, waitLength)) {
+                            if (!queueAudio(waitData, waitLength, false)) {
+                                heap_caps_free(waitData);
+                            }
+                        }
                         firstWaitPlayed = true;
                     }
                 }
@@ -413,57 +472,33 @@ bool uploadRecordingAndPlayReply() {
         return false;
     }
 
-    WiFiClientSecure resultClient;
-    resultClient.setInsecure();
-    HTTPClient resultHttp;
-    const String resultUrl = String(ASSISTANT_BASE_URL) +
-        "/voice/jobs/" + jobId + "/result/stream";
-    if (!resultHttp.begin(resultClient, resultUrl)) return false;
-    resultHttp.setTimeout(API_TIMEOUT_MS);
-    resultHttp.addHeader("Authorization", makeAuthorizationHeader());
-    const int resultStatus = resultHttp.GET();
-    if (resultStatus != HTTP_CODE_OK) {
-        Serial.printf("Voice result HTTP %d\n", resultStatus);
-        if (resultStatus > 0) Serial.println(resultHttp.getString());
-        resultHttp.end();
+    Serial.println("Downloading final assistant reply while audio task runs...");
+    uint8_t* resultData = nullptr;
+    size_t resultReceived = 0;
+    if (!downloadAudioBuffer(String("/voice/jobs/") + jobId + "/result/stream",
+                             resultData, resultReceived)) {
         setLeds(false, false);
         return false;
     }
 
-    const int resultLength = resultHttp.getSize();
-    if (resultLength <= static_cast<int>(WAV_HEADER_SIZE) ||
-        resultLength > static_cast<int>(MAX_RESPONSE_AUDIO_BYTES)) {
-        Serial.printf("Unsupported result size: %d\n", resultLength);
-        resultHttp.end();
+    finalPlaybackDone = false;
+    if (!queueAudio(resultData, resultReceived, true)) {
+        heap_caps_free(resultData);
         setLeds(false, false);
         return false;
     }
-    uint8_t* resultData = static_cast<uint8_t*>(
-        heap_caps_malloc(static_cast<size_t>(resultLength), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!resultData) {
-        resultHttp.end();
-        setLeds(false, false);
-        return false;
+
+    // The network work is finished. Wait only for the audio task to finish
+    // the already queued clips; it has been playing cues during polling/download.
+    const uint32_t playbackWaitStarted = millis();
+    while (!finalPlaybackDone &&
+           static_cast<uint32_t>(millis() - playbackWaitStarted) < JOB_MAX_WAIT_MS) {
+        delay(10);
     }
-    WiFiClient* resultStream = resultHttp.getStreamPtr();
-    size_t resultReceived = 0;
-    const uint32_t resultStarted = millis();
-    while (resultReceived < static_cast<size_t>(resultLength) &&
-           static_cast<uint32_t>(millis() - resultStarted) < API_TIMEOUT_MS) {
-        const size_t count = resultStream->readBytes(
-            reinterpret_cast<char*>(resultData + resultReceived),
-            min(static_cast<size_t>(1024), static_cast<size_t>(resultLength) - resultReceived));
-        if (count == 0) break;
-        resultReceived += count;
-    }
-    resultHttp.end();
-    const bool played = resultReceived == static_cast<size_t>(resultLength) &&
-                        playWavBuffer(resultData, resultReceived);
-    heap_caps_free(resultData);
     setLeds(false, false);
-    Serial.println(played ? "Assistant reply playback finished." :
-                            "Assistant reply playback failed.");
-    return played;
+    Serial.println(finalPlaybackDone ? "Assistant reply playback finished." :
+                                       "Assistant reply playback timed out.");
+    return finalPlaybackDone;
 }
 
 bool initializeAudio() {
@@ -645,6 +680,20 @@ void setup() {
             delay(1000);
         }
     }
+
+    audioQueue = xQueueCreate(AUDIO_QUEUE_LENGTH, sizeof(AudioQueueItem));
+    if (!audioQueue) {
+        Serial.println("ERROR: Could not create audio queue.");
+        while (true) delay(1000);
+    }
+
+    const BaseType_t taskResult = xTaskCreatePinnedToCore(
+        audioPlaybackTask, "audioPlayback", 4096, nullptr, 2, nullptr, 1);
+    if (taskResult != pdPASS) {
+        Serial.println("ERROR: Could not start audio playback task.");
+        while (true) delay(1000);
+    }
+    Serial.println("Audio playback task started on core 1.");
 }
 
 void loop() {
