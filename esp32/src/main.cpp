@@ -1087,7 +1087,7 @@ void setup() {
     Serial.println();
     Serial.println("========================================");
     Serial.println("AI Voice Assistant - ESP32");
-    Serial.println("Firmware: 0.3.0-opus-uplink");
+    Serial.println("Firmware: 0.4.0-opus-audio");
     Serial.println("Audio: Opus uplink + Opus downlink");
     Serial.printf("Board: %s\n", board_config::BOARD_NAME);
     Serial.printf("Codec: %s\n", board_config::CODEC_NAME);
