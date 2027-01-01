@@ -1,12 +1,16 @@
 #include <Arduino.h>
 #include <esp_heap_caps.h>
 #include <esp32-hal-psram.h>
+#include <WiFi.h>
+
+#include "secrets.h"
 
 #include "AudioKitHAL.h"
 #include "board_config.h"
 
 namespace {
 constexpr uint32_t SAMPLE_RATE_HZ = 16000;
+constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
 constexpr uint32_t MAX_RECORDING_SECONDS = 30;
 constexpr size_t MAX_RECORDING_SAMPLES =
     SAMPLE_RATE_HZ * MAX_RECORDING_SECONDS;
@@ -31,6 +35,35 @@ int16_t outputBuffer[I2S_BUFFER_SAMPLES];
 size_t recordedSamples = 0;
 bool hasRecording = false;
 uint8_t currentVolume = INITIAL_VOLUME_PERCENT;
+
+bool initializeWiFi() {
+    Serial.println();
+    Serial.println("Connecting to Wi-Fi...");
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+    const uint32_t startedAt = millis();
+    while (WiFi.status() != WL_CONNECTED &&
+           static_cast<uint32_t>(millis() - startedAt) < WIFI_CONNECT_TIMEOUT_MS) {
+        delay(250);
+        Serial.print(".");
+    }
+    Serial.println();
+
+    if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("WARNING: Wi-Fi connection failed. Audio test will continue offline.");
+        return false;
+    }
+
+    Serial.println("Wi-Fi connected.");
+    Serial.print("SSID: ");
+    Serial.println(WiFi.SSID());
+    Serial.print("IP address: ");
+    Serial.println(WiFi.localIP());
+    Serial.printf("Signal strength: %d dBm\\n", WiFi.RSSI());
+    return true;
+}
 
 bool initializeAudio() {
     auto config = audioKit.defaultConfig(AudioInputOutput);
@@ -79,10 +112,10 @@ bool initializeAudio() {
     // Increase the ES8388 microphone preamplifier gain.
     // 18 dB is a strong first step while leaving 6 dB headroom
     // below the codec's maximum setting of 24 dB.
-    if (es8388_set_mic_gain(MIC_GAIN_18DB) != ESP_OK) {
+    if (es8388_set_mic_gain(MIC_GAIN_21DB) != ESP_OK) {
         Serial.println("WARNING: Could not set microphone gain.");
     } else {
-        Serial.println("Microphone preamp gain: +18 dB");
+        Serial.println("Microphone preamp gain: +21 dB");
     }
 
     pinMode(KEY_REC, INPUT);
@@ -192,6 +225,8 @@ void setup() {
     Serial.printf("Board: %s\n", board_config::BOARD_NAME);
     Serial.printf("Codec: %s\n", board_config::CODEC_NAME);
     Serial.println("========================================");
+
+    initializeWiFi();
 
     if (!initializeAudio()) {
         Serial.println("Parrot test halted. Check the serial log.");
