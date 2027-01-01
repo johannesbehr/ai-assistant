@@ -1,39 +1,151 @@
 #include <Arduino.h>
 
-// Ai-Thinker ESP32-Audio-Kit V2.2 (ESP32-A1S, ES8388), AUDIOKIT_BOARD=5
-// Button diagnostic: KEY1..KEY6 are wired active-low.
+#include "AudioKitHAL.h"
+#include "board_config.h"
+
 namespace {
-struct Key {
-    const char* name;
-    uint8_t pin;
-    bool externalPullup;
-    bool lastRawHigh;
-    bool stableHigh;
-    uint32_t changedAt;
-};
+constexpr uint32_t SAMPLE_RATE_HZ = 16000;
+constexpr uint32_t MAX_RECORDING_SECONDS = 2;
+constexpr size_t MAX_RECORDING_SAMPLES =
+    SAMPLE_RATE_HZ * MAX_RECORDING_SECONDS;
+constexpr size_t I2S_FRAMES_PER_BUFFER = 256;
+constexpr size_t I2S_BUFFER_SAMPLES = I2S_FRAMES_PER_BUFFER * 2;
+constexpr uint8_t INITIAL_VOLUME_PERCENT = 90;
+constexpr uint8_t VOLUME_STEP_PERCENT = 5;
 
-Key keys[] = {
-    {"KEY1 / REC",    36, true,  true, true,  0},
-    {"KEY2 / MODE",   13, false, true, true,  0},
-    {"KEY3 / SET",    19, false, true, true,  0},
-    {"KEY4 / PLAY",   23, false, true, true,  0},
-    {"KEY5 / VOL-",   18, false, true, true,  0},
-    {"KEY6 / VOL+",    5, false, true, true,  0},
-};
-constexpr size_t KEY_COUNT = sizeof(keys) / sizeof(keys[0]);
-constexpr uint32_t DEBOUNCE_MS = 35;
-constexpr uint32_t STATUS_INTERVAL_MS = 2000;
-uint32_t lastStatusAt = 0;
+// Verified on the Ai-Thinker ESP32-Audio-Kit V2.2, variant 5.
+// All buttons are active-low. GPIO36 has no internal pull-up.
+constexpr uint8_t KEY_REC = 36;    // KEY1
+constexpr uint8_t KEY_MODE = 13;   // KEY2 (reserved)
+constexpr uint8_t KEY_SET = 19;    // KEY3 (reserved)
+constexpr uint8_t KEY_PLAY = 23;   // KEY4
+constexpr uint8_t KEY_VOLUME_DOWN = 18; // KEY5
+constexpr uint8_t KEY_VOLUME_UP = 5;    // KEY6
 
-void printStates(const char* prefix) {
-    Serial.print(prefix);
-    for (size_t i = 0; i < KEY_COUNT; ++i) {
-        Serial.printf(" %s=GPIO%u:%s",
-                      keys[i].name,
-                      keys[i].pin,
-                      digitalRead(keys[i].pin) == LOW ? "LOW" : "HIGH");
+AudioKit audioKit;
+int16_t recording[MAX_RECORDING_SAMPLES];
+int16_t inputBuffer[I2S_BUFFER_SAMPLES];
+int16_t outputBuffer[I2S_BUFFER_SAMPLES];
+size_t recordedSamples = 0;
+bool hasRecording = false;
+uint8_t currentVolume = INITIAL_VOLUME_PERCENT;
+
+bool initializeAudio() {
+    auto config = audioKit.defaultConfig(AudioInputOutput);
+    config.sample_rate = AUDIO_HAL_16K_SAMPLES;
+    config.bits_per_sample = AUDIO_HAL_BIT_LENGTH_16BITS;
+    config.adc_input = AUDIO_HAL_ADC_INPUT_LINE1;
+    config.dac_output = AUDIO_HAL_DAC_OUTPUT_ALL;
+    config.sd_active = false;
+
+    Serial.println("Initializing ES8388 for microphone + speaker...");
+    if (!audioKit.begin(config)) {
+        Serial.println("ERROR: AudioKit initialization failed.");
+        return false;
     }
-    Serial.println();
+
+    pinMode(board_config::AUDIO_AMP_ENABLE, OUTPUT);
+    digitalWrite(board_config::AUDIO_AMP_ENABLE, HIGH);
+    audioKit.setSpeakerActive(true);
+
+    if (!audioKit.setVolume(currentVolume)) {
+        Serial.println("WARNING: Codec volume setting failed.");
+    }
+
+    pinMode(KEY_REC, INPUT);
+    pinMode(KEY_PLAY, INPUT_PULLUP);
+    pinMode(KEY_VOLUME_DOWN, INPUT_PULLUP);
+    pinMode(KEY_VOLUME_UP, INPUT_PULLUP);
+    pinMode(KEY_MODE, INPUT_PULLUP);
+    pinMode(KEY_SET, INPUT_PULLUP);
+
+    Serial.printf("Audio ready: %lu Hz, volume %u%%\n",
+                  static_cast<unsigned long>(SAMPLE_RATE_HZ), currentVolume);
+    Serial.printf("REC=GPIO%u, PLAY=GPIO%u, VOL-=GPIO%u, VOL+=GPIO%u\n",
+                  KEY_REC, KEY_PLAY, KEY_VOLUME_DOWN, KEY_VOLUME_UP);
+    Serial.println("Hold KEY1/REC to record (max. 2 seconds). Press KEY4/PLAY to listen.");
+    Serial.println("KEY5 lowers and KEY6 raises the volume.");
+    return true;
+}
+
+void changeVolume(int direction) {
+    const int next = static_cast<int>(currentVolume) +
+                     direction * static_cast<int>(VOLUME_STEP_PERCENT);
+    currentVolume = static_cast<uint8_t>(constrain(next, 0, 100));
+    if (audioKit.setVolume(currentVolume)) {
+        Serial.printf("Volume: %u%%\n", currentVolume);
+    } else {
+        Serial.println("WARNING: Could not change codec volume.");
+    }
+}
+
+void recordWhilePressed() {
+    recordedSamples = 0;
+    hasRecording = false;
+
+    Serial.println("Recording...");
+    while (digitalRead(KEY_REC) == LOW &&
+           recordedSamples < MAX_RECORDING_SAMPLES) {
+        const size_t bytesRead = audioKit.read(inputBuffer, sizeof(inputBuffer));
+        const size_t framesRead = bytesRead / (2 * sizeof(int16_t));
+
+        for (size_t frame = 0;
+             frame < framesRead && recordedSamples < MAX_RECORDING_SAMPLES;
+             ++frame) {
+            const int32_t left = inputBuffer[frame * 2];
+            const int32_t right = inputBuffer[frame * 2 + 1];
+            recording[recordedSamples++] =
+                static_cast<int16_t>((left + right) / 2);
+        }
+    }
+
+    if (recordedSamples >= MAX_RECORDING_SAMPLES) {
+        Serial.println("Maximum recording length reached; release KEY1/REC.");
+        while (digitalRead(KEY_REC) == LOW) {
+            delay(10);
+        }
+    }
+
+    hasRecording = recordedSamples > 0;
+    Serial.printf("Recording finished: %u samples (%.2f seconds)%s\n",
+                  static_cast<unsigned>(recordedSamples),
+                  static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ,
+                  recordedSamples >= MAX_RECORDING_SAMPLES ? " - buffer full" : "");
+}
+
+void playRecording() {
+    if (!hasRecording || recordedSamples == 0) {
+        Serial.println("No recording yet. Hold KEY1/REC first.");
+        return;
+    }
+
+    Serial.printf("Playing %.2f seconds...\n",
+                  static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
+
+    size_t position = 0;
+    while (position < recordedSamples) {
+        const size_t frames =
+            min(I2S_FRAMES_PER_BUFFER, recordedSamples - position);
+
+        for (size_t frame = 0; frame < frames; ++frame) {
+            const int16_t sample = recording[position + frame];
+            outputBuffer[frame * 2] = sample;
+            outputBuffer[frame * 2 + 1] = sample;
+        }
+
+        const size_t bytesToWrite = frames * 2 * sizeof(int16_t);
+        const size_t bytesWritten = audioKit.write(outputBuffer, bytesToWrite);
+        if (bytesWritten != bytesToWrite) {
+            Serial.printf("WARNING: I2S wrote %u of %u bytes.\n",
+                          static_cast<unsigned>(bytesWritten),
+                          static_cast<unsigned>(bytesToWrite));
+            break;
+        }
+
+        position += frames;
+    }
+
+    Serial.println("Playback finished.");
 }
 } // namespace
 
@@ -42,54 +154,62 @@ void setup() {
     delay(500);
 
     Serial.println();
-    Serial.println("==============================================");
-    Serial.println("ESP32-Audio-Kit V2.2 - Button diagnostic");
-    Serial.println("KEY1=GPIO36  KEY2=GPIO13  KEY3=GPIO19");
-    Serial.println("KEY4=GPIO23  KEY5=GPIO18  KEY6=GPIO5");
-    Serial.println("Buttons are expected to be active LOW.");
-    Serial.println("==============================================");
+    Serial.println("========================================");
+    Serial.println("AI Voice Assistant - ESP32 Parrot Test");
+    Serial.printf("Board: %s\n", board_config::BOARD_NAME);
+    Serial.printf("Codec: %s\n", board_config::CODEC_NAME);
+    Serial.println("========================================");
 
-    for (size_t i = 0; i < KEY_COUNT; ++i) {
-        // GPIO36 is input-only and has no internal pull-up.
-        pinMode(keys[i].pin, keys[i].externalPullup ? INPUT : INPUT_PULLUP);
-        const bool high = digitalRead(keys[i].pin) == HIGH;
-        keys[i].lastRawHigh = high;
-        keys[i].stableHigh = high;
-        keys[i].changedAt = millis();
+    if (!initializeAudio()) {
+        Serial.println("Parrot test halted. Check the serial log.");
+        while (true) {
+            delay(1000);
+        }
     }
-
-    printStates("Initial levels:");
-    Serial.println("Press and release each of the six KEY buttons.");
-    Serial.println("Events will be printed below; status is repeated every 2 seconds.");
-    lastStatusAt = millis();
 }
 
 void loop() {
-    const uint32_t now = millis();
-
-    for (size_t i = 0; i < KEY_COUNT; ++i) {
-        const bool rawHigh = digitalRead(keys[i].pin) == HIGH;
-
-        if (rawHigh != keys[i].lastRawHigh) {
-            keys[i].lastRawHigh = rawHigh;
-            keys[i].changedAt = now;
-        }
-
-        if (rawHigh != keys[i].stableHigh &&
-            static_cast<uint32_t>(now - keys[i].changedAt) >= DEBOUNCE_MS) {
-            keys[i].stableHigh = rawHigh;
-            Serial.printf("%s: %s (GPIO%u is %s)\n",
-                          keys[i].name,
-                          rawHigh ? "RELEASED" : "PRESSED",
-                          keys[i].pin,
-                          rawHigh ? "HIGH" : "LOW");
+    if (digitalRead(KEY_REC) == LOW) {
+        delay(25);
+        if (digitalRead(KEY_REC) == LOW) {
+            recordWhilePressed();
+            delay(150);
+            return;
         }
     }
 
-    if (static_cast<uint32_t>(now - lastStatusAt) >= STATUS_INTERVAL_MS) {
-        printStates("Current levels:");
-        lastStatusAt = now;
+    if (digitalRead(KEY_PLAY) == LOW) {
+        delay(25);
+        if (digitalRead(KEY_PLAY) == LOW) {
+            playRecording();
+            while (digitalRead(KEY_PLAY) == LOW) {
+                delay(10);
+            }
+            delay(100);
+        }
     }
 
-    delay(5);
+    if (digitalRead(KEY_VOLUME_DOWN) == LOW) {
+        delay(25);
+        if (digitalRead(KEY_VOLUME_DOWN) == LOW) {
+            changeVolume(-1);
+            while (digitalRead(KEY_VOLUME_DOWN) == LOW) {
+                delay(10);
+            }
+            delay(40);
+        }
+    }
+
+    if (digitalRead(KEY_VOLUME_UP) == LOW) {
+        delay(25);
+        if (digitalRead(KEY_VOLUME_UP) == LOW) {
+            changeVolume(1);
+            while (digitalRead(KEY_VOLUME_UP) == LOW) {
+                delay(10);
+            }
+            delay(40);
+        }
+    }
+
+    delay(10);
 }
