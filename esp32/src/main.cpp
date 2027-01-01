@@ -62,6 +62,15 @@ bool hasRecording = false;
 uint8_t currentVolume = INITIAL_VOLUME_PERCENT;
 String conversationSessionId;
 
+struct OpusEncodeTaskContext {
+    uint8_t* body = nullptr;
+    size_t bodyBytes = 0;
+    bool ok = false;
+    volatile bool done = false;
+};
+
+OpusEncodeTaskContext opusEncodeTaskContext;
+
 void setLeds(bool statusOn, bool activityOn) {
     digitalWrite(LED_STATUS, statusOn ? LOW : HIGH);
     digitalWrite(LED_ACTIVITY, activityOn ? LOW : HIGH);
@@ -557,7 +566,7 @@ void runOpusLoopbackTask() {
                   opusLoopbackTaskOk ? "DONE" : "FAILED");
 }
 
-bool encodeRecordingToOpusStream(uint8_t*& body, size_t& bodyBytes) {
+bool encodeRecordingToOpusStreamImpl(uint8_t*& body, size_t& bodyBytes) {
     body = nullptr;
     bodyBytes = 0;
     if (!hasRecording || recordedSamples == 0) return false;
@@ -605,7 +614,7 @@ bool encodeRecordingToOpusStream(uint8_t*& body, size_t& bodyBytes) {
         memcpy(body + written, packet, static_cast<size_t>(packetBytes));
         written += static_cast<size_t>(packetBytes);
         position += valid;
-        if (((position / FRAME_SAMPLES) % 20) == 0) vTaskDelay(pdMS_TO_TICKS(1));
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 
     opus_encoder_destroy(encoder);
@@ -618,6 +627,46 @@ bool encodeRecordingToOpusStream(uint8_t*& body, size_t& bodyBytes) {
     Serial.printf("OPUS_UPLOAD_ENCODED frames=%u bytes=%u\n", static_cast<unsigned>(frameCount), static_cast<unsigned>(bodyBytes));
     return true;
 }
+void opusEncodeWorkerTask(void* parameter) {
+    auto* context = static_cast<OpusEncodeTaskContext*>(parameter);
+    uint8_t* body = nullptr;
+    size_t bodyBytes = 0;
+    const bool ok = encodeRecordingToOpusStreamImpl(body, bodyBytes);
+    context->body = body;
+    context->bodyBytes = bodyBytes;
+    context->ok = ok;
+    context->done = true;
+    vTaskDelete(nullptr);
+}
+
+bool encodeRecordingToOpusStream(uint8_t*& body, size_t& bodyBytes) {
+    body = nullptr;
+    bodyBytes = 0;
+    opusEncodeTaskContext.body = nullptr;
+    opusEncodeTaskContext.bodyBytes = 0;
+    opusEncodeTaskContext.ok = false;
+    opusEncodeTaskContext.done = false;
+
+    Serial.println("Starting Opus encoder task on core 0...");
+    const BaseType_t result = xTaskCreatePinnedToCore(
+        opusEncodeWorkerTask, "opusEncode", 8192,
+        &opusEncodeTaskContext, 2, nullptr, 0);
+    if (result != pdPASS) {
+        Serial.println("ERROR: Could not start Opus encoder task.");
+        return false;
+    }
+
+    while (!opusEncodeTaskContext.done) {
+        delay(10);
+    }
+
+    body = opusEncodeTaskContext.body;
+    bodyBytes = opusEncodeTaskContext.bodyBytes;
+    Serial.printf("OPUS_ENCODER_TASK_%s\\n",
+                  opusEncodeTaskContext.ok ? "DONE" : "FAILED");
+    return opusEncodeTaskContext.ok;
+}
+
 bool uploadRecordingAndPlayReply() {
     if (!hasRecording || recordedSamples == 0) return false;
 
