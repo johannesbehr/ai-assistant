@@ -40,3 +40,11 @@ For genuine live forwarding through nginx, the `/assistant/voice/opus-stream` lo
 ## Compatibility
 
 This is a new endpoint. The current `/voice`, `/voice/jobs`, and WAV result endpoints remain available and unchanged.
+
+## Opus downlink (gateway to ESP32)
+
+The gateway exposes `GET /voice/jobs/{job_id}/result/opus-stream`. It converts the completed Piper WAV response to mono 16 kHz Opus, using 20 ms packets and the same two-byte big-endian length prefix as the uplink. The response is `application/octet-stream` with a known Content-Length.
+
+The ESP32 reads and decodes packets incrementally and writes each decoded frame to I2S while the HTTP response is still arriving. This removes the full WAV allocation on the ESP32 and overlaps network transfer with playback. The gateway currently finishes Piper synthesis before encoding the Opus response; live text-to-speech generation and encoding are a later step.
+
+The existing WAV result endpoints remain available for compatibility. The current firmware uses the Opus result endpoint for assistant replies.
