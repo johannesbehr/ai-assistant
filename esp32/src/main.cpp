@@ -6,6 +6,7 @@
 #include <HTTPClient.h>
 #include <mbedtls/base64.h>
 #include <cstring>
+#include <ArduinoJson.h>
 
 #include "secrets.h"
 
@@ -16,6 +17,8 @@ namespace {
 constexpr uint32_t SAMPLE_RATE_HZ = 16000;
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
 constexpr uint32_t API_TIMEOUT_MS = 180000;
+constexpr uint32_t JOB_POLL_INTERVAL_MS = 900;
+constexpr uint32_t JOB_MAX_WAIT_MS = 240000;
 constexpr size_t WAV_HEADER_SIZE = 44;
 constexpr size_t MAX_RESPONSE_AUDIO_BYTES = 2 * 1024 * 1024;
 constexpr uint32_t MAX_RECORDING_SECONDS = 30;
@@ -171,14 +174,115 @@ uint32_t readLe32(const uint8_t* p) {
            (static_cast<uint32_t>(p[3]) << 24);
 }
 
-bool uploadRecordingAndPlayReply() {
-    if (!hasRecording || recordedSamples == 0) {
-        Serial.println("No recording to send.");
+bool playWavBuffer(const uint8_t* audioData, size_t totalBytes) {
+    if (totalBytes <= WAV_HEADER_SIZE ||
+        memcmp(audioData, "RIFF", 4) != 0 ||
+        memcmp(audioData + 8, "WAVE", 4) != 0 ||
+        memcmp(audioData + 36, "data", 4) != 0) {
+        Serial.println("ERROR: Invalid WAV response.");
         return false;
     }
 
-    Serial.println();
-    Serial.println("Preparing WAV upload...");
+    const uint16_t format = readLe16(audioData + 20);
+    const uint16_t channels = readLe16(audioData + 22);
+    const uint32_t sampleRate = readLe32(audioData + 24);
+    const uint16_t bitsPerSample = readLe16(audioData + 34);
+    const uint32_t dataBytes = readLe32(audioData + 40);
+    if (format != 1 || (channels != 1 && channels != 2) ||
+        bitsPerSample != 16 || sampleRate < 8000 || sampleRate > 48000 ||
+        dataBytes == 0 || dataBytes > totalBytes - WAV_HEADER_SIZE) {
+        Serial.println("ERROR: Unsupported WAV format.");
+        return false;
+    }
+
+    const uint8_t* pcm = audioData + WAV_HEADER_SIZE;
+    const size_t inputFrames = dataBytes / (channels * 2);
+    const size_t outputFrames = static_cast<size_t>(
+        (static_cast<uint64_t>(inputFrames) * SAMPLE_RATE_HZ + sampleRate - 1) / sampleRate);
+    setLeds(false, true);
+    for (size_t out = 0; out < outputFrames;) {
+        const size_t frames = min(I2S_FRAMES_PER_BUFFER, outputFrames - out);
+        for (size_t i = 0; i < frames; ++i) {
+            size_t index = static_cast<size_t>(
+                static_cast<uint64_t>(out + i) * sampleRate / SAMPLE_RATE_HZ);
+            if (index >= inputFrames) index = inputFrames - 1;
+            const size_t offset = index * channels * 2;
+            const int16_t left = static_cast<int16_t>(readLe16(pcm + offset));
+            int16_t sample = left;
+            if (channels == 2) {
+                const int16_t right = static_cast<int16_t>(readLe16(pcm + offset + 2));
+                sample = static_cast<int16_t>((static_cast<int32_t>(left) + right) / 2);
+            }
+            outputBuffer[i * 2] = sample;
+            outputBuffer[i * 2 + 1] = sample;
+        }
+        const size_t bytes = frames * 2 * sizeof(int16_t);
+        if (audioKit.write(outputBuffer, bytes) != bytes) {
+            Serial.println("WARNING: Short I2S write.");
+            return false;
+        }
+        out += frames;
+    }
+    setLeds(false, false);
+    return true;
+}
+
+bool getAudioAndPlay(const String& path) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    if (!http.begin(client, String(ASSISTANT_BASE_URL) + path)) return false;
+    http.setTimeout(API_TIMEOUT_MS);
+    http.addHeader("Authorization", makeAuthorizationHeader());
+    const int status = http.GET();
+    if (status != HTTP_CODE_OK) {
+        Serial.printf("Audio GET failed: HTTP %d\n", status);
+        http.end();
+        return false;
+    }
+
+    const int length = http.getSize();
+    if (length <= static_cast<int>(WAV_HEADER_SIZE) ||
+        length > static_cast<int>(MAX_RESPONSE_AUDIO_BYTES)) {
+        Serial.printf("Unsupported audio size: %d\n", length);
+        http.end();
+        return false;
+    }
+    uint8_t* data = static_cast<uint8_t*>(
+        heap_caps_malloc(static_cast<size_t>(length), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!data) {
+        Serial.println("Not enough PSRAM for audio.");
+        http.end();
+        return false;
+    }
+    WiFiClient* stream = http.getStreamPtr();
+    size_t received = 0;
+    const uint32_t started = millis();
+    while (received < static_cast<size_t>(length) &&
+           static_cast<uint32_t>(millis() - started) < API_TIMEOUT_MS) {
+        const size_t count = stream->readBytes(
+            reinterpret_cast<char*>(data + received),
+            min(static_cast<size_t>(1024), static_cast<size_t>(length) - received));
+        if (count == 0) break;
+        received += count;
+    }
+    http.end();
+    const bool ok = received == static_cast<size_t>(length) &&
+                    playWavBuffer(data, received);
+    heap_caps_free(data);
+    return ok;
+}
+
+String jsonString(const String& json, const char* key) {
+    JsonDocument doc;
+    if (deserializeJson(doc, json)) return String();
+    return String(doc[key] | "");
+}
+
+bool uploadRecordingAndPlayReply() {
+    if (!hasRecording || recordedSamples == 0) return false;
+
+    Serial.println("\nPreparing asynchronous WAV upload...");
     const char* boundary = "----ESP32VoiceAssistantBoundary7MA4YWxk";
     String sessionPart;
     if (conversationSessionId.length() > 0) {
@@ -193,19 +297,16 @@ bool uploadRecordingAndPlayReply() {
     const size_t pcmBytes = recordedSamples * sizeof(int16_t);
     const size_t wavBytes = WAV_HEADER_SIZE + pcmBytes;
     const size_t bodyBytes = prefix.length() + wavBytes + suffix.length();
-
     uint8_t* body = static_cast<uint8_t*>(
         heap_caps_malloc(bodyBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!body) {
-        Serial.printf("ERROR: Could not allocate %u bytes for upload.\n",
-                      static_cast<unsigned>(bodyBytes));
+        Serial.println("ERROR: Upload allocation failed.");
         return false;
     }
 
     size_t pos = 0;
     memcpy(body + pos, prefix.c_str(), prefix.length());
     pos += prefix.length();
-
     uint8_t* wav = body + pos;
     memcpy(wav, "RIFF", 4);
     writeLe32(wav + 4, static_cast<uint32_t>(36 + pcmBytes));
@@ -221,167 +322,148 @@ bool uploadRecordingAndPlayReply() {
     writeLe32(wav + 40, static_cast<uint32_t>(pcmBytes));
     memcpy(wav + WAV_HEADER_SIZE, recording, pcmBytes);
     pos += wavBytes;
-
     memcpy(body + pos, suffix.c_str(), suffix.length());
 
     WiFiClientSecure client;
-    // Temporary until the server CA certificate is installed.
     client.setInsecure();
-
     HTTPClient http;
-    const String url = String(ASSISTANT_BASE_URL) + "/voice";
-    if (!http.begin(client, url)) {
-        Serial.println("ERROR: Could not initialize voice upload.");
+    if (!http.begin(client, String(ASSISTANT_BASE_URL) + "/voice/jobs")) {
         heap_caps_free(body);
         return false;
     }
-
     http.setTimeout(API_TIMEOUT_MS);
     http.addHeader("Authorization", makeAuthorizationHeader());
     http.addHeader("Content-Type", String("multipart/form-data; boundary=") + boundary);
-    http.addHeader("Accept", "audio/wav");
-    const char* responseHeaderNames[] = {"X-Session-ID"};
-    http.collectHeaders(responseHeaderNames, 1);
-
-    setLeds(true, true); // Both LEDs: waiting for gateway / AI response
-    Serial.printf("Uploading %.2f seconds (%u bytes)...\n",
-                  static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ,
-                  static_cast<unsigned>(bodyBytes));
+    setLeds(true, true);
+    Serial.printf("Uploading %.2f seconds...\n",
+                  static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
     const int status = http.POST(body, bodyBytes);
     heap_caps_free(body);
-
-    if (status != HTTP_CODE_OK) {
-        setLeds(false, false);
-        Serial.printf("Voice endpoint returned HTTP %d\n", status);
-        if (status > 0) {
-            Serial.println(http.getString());
-        } else {
-            Serial.printf("HTTPS error: %s\n", http.errorToString(status).c_str());
-        }
+    if (status != HTTP_CODE_OK && status != HTTP_CODE_ACCEPTED) {
+        Serial.printf("Voice job start failed: HTTP %d\n", status);
+        if (status > 0) Serial.println(http.getString());
         http.end();
+        setLeds(false, false);
         return false;
     }
-
-    const String returnedSessionId = http.header("X-Session-ID");
-    if (returnedSessionId.length() > 0) {
-        conversationSessionId = returnedSessionId;
-        Serial.printf("Conversation session active (%u chars).\n",
-                      static_cast<unsigned>(conversationSessionId.length()));
-    } else {
-        Serial.println("WARNING: Gateway did not return a session ID; context may not persist.");
-    }
-    Serial.println("Assistant response received. Reading WAV...");
-    WiFiClient* stream = http.getStreamPtr();
-    uint8_t wavHeader[WAV_HEADER_SIZE];
-    const size_t headerRead = stream->readBytes(
-        reinterpret_cast<char*>(wavHeader), WAV_HEADER_SIZE);
-    if (headerRead != WAV_HEADER_SIZE ||
-        memcmp(wavHeader, "RIFF", 4) != 0 ||
-        memcmp(wavHeader + 8, "WAVE", 4) != 0 ||
-        memcmp(wavHeader + 36, "data", 4) != 0) {
-        Serial.println("ERROR: Unsupported or invalid WAV response header.");
-        setLeds(false, false);
-        http.end();
-        return false;
-    }
-
-    const uint16_t format = readLe16(wavHeader + 20);
-    const uint16_t channels = readLe16(wavHeader + 22);
-    const uint32_t sampleRate = readLe32(wavHeader + 24);
-    const uint16_t bitsPerSample = readLe16(wavHeader + 34);
-    const uint32_t dataBytes = readLe32(wavHeader + 40);
-
-    if (format != 1 || (channels != 1 && channels != 2) ||
-        bitsPerSample != 16 || sampleRate < 8000 || sampleRate > 48000 ||
-        dataBytes == 0 || dataBytes > MAX_RESPONSE_AUDIO_BYTES) {
-        Serial.printf("ERROR: Unsupported WAV format: %u Hz, %u ch, %u bit, %u bytes.\n",
-                      static_cast<unsigned>(sampleRate), channels, bitsPerSample,
-                      static_cast<unsigned>(dataBytes));
-        setLeds(false, false);
-        http.end();
-        return false;
-    }
-
-    uint8_t* audioData = static_cast<uint8_t*>(
-        heap_caps_malloc(dataBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!audioData) {
-        Serial.printf("ERROR: Not enough PSRAM for %u response bytes.\n",
-                      static_cast<unsigned>(dataBytes));
-        setLeds(false, false);
-        http.end();
-        return false;
-    }
-
-    size_t received = 0;
-    while (received < dataBytes) {
-        const size_t chunk = stream->readBytes(
-            reinterpret_cast<char*>(audioData + received),
-            min(static_cast<size_t>(1024), static_cast<size_t>(dataBytes) - received));
-        if (chunk == 0) break;
-        received += chunk;
-    }
+    const String response = http.getString();
     http.end();
 
-    if (received != dataBytes) {
-        Serial.printf("ERROR: Incomplete audio response (%u/%u bytes).\n",
-                      static_cast<unsigned>(received), static_cast<unsigned>(dataBytes));
-        heap_caps_free(audioData);
+    JsonDocument startDoc;
+    if (deserializeJson(startDoc, response)) {
+        Serial.println("ERROR: Invalid job response JSON.");
+        setLeds(false, false);
+        return false;
+    }
+    const String jobId = startDoc["job_id"] | "";
+    const String returnedSession = startDoc["session_id"] | "";
+    if (jobId.isEmpty()) {
+        Serial.println("ERROR: Gateway did not return a job ID.");
+        setLeds(false, false);
+        return false;
+    }
+    if (!returnedSession.isEmpty()) conversationSessionId = returnedSession;
+    Serial.printf("Voice job started: %s\n", jobId.c_str());
+
+    uint32_t lastSequence = 0;
+    bool firstWaitPlayed = false;
+    const uint32_t jobStarted = millis();
+    String jobStatus = "processing";
+    while (jobStatus == "processing" &&
+           static_cast<uint32_t>(millis() - jobStarted) < JOB_MAX_WAIT_MS) {
+        WiFiClientSecure pollClient;
+        pollClient.setInsecure();
+        HTTPClient poll;
+        const String pollUrl = String(ASSISTANT_BASE_URL) +
+            "/voice/jobs/" + jobId + "?after=" + String(lastSequence);
+        if (!poll.begin(pollClient, pollUrl)) {
+            delay(JOB_POLL_INTERVAL_MS);
+            continue;
+        }
+        poll.setTimeout(15000);
+        poll.addHeader("Authorization", makeAuthorizationHeader());
+        const int pollStatus = poll.GET();
+        if (pollStatus == HTTP_CODE_OK) {
+            const String statusJson = poll.getString();
+            JsonDocument statusDoc;
+            if (!deserializeJson(statusDoc, statusJson)) {
+                jobStatus = statusDoc["status"] | "processing";
+                JsonArray events = statusDoc["wait_sounds"].as<JsonArray>();
+                for (JsonObject event : events) {
+                    const uint32_t sequence = event["sequence"] | 0;
+                    const String name = event["name"] | "";
+                    if (sequence > lastSequence && !name.isEmpty()) {
+                        lastSequence = sequence;
+                        Serial.printf("Playing wait cue: %s\n", name.c_str());
+                        getAudioAndPlay(String("/voice/wait-sounds/") + name);
+                        firstWaitPlayed = true;
+                    }
+                }
+            }
+        } else {
+            Serial.printf("Job poll HTTP %d\n", pollStatus);
+        }
+        poll.end();
+        if (jobStatus == "processing") delay(JOB_POLL_INTERVAL_MS);
+    }
+
+    if (jobStatus != "completed") {
+        Serial.printf("Voice job ended with status: %s\n", jobStatus.c_str());
         setLeds(false, false);
         return false;
     }
 
-    const size_t inputFrames = dataBytes / (channels * 2);
-    // Use 64-bit arithmetic: inputFrames * SAMPLE_RATE_HZ can exceed
-    // 32-bit size_t on the ESP32 for longer assistant replies.
-    const size_t outputFrames = static_cast<size_t>(
-        (static_cast<uint64_t>(inputFrames) * SAMPLE_RATE_HZ + sampleRate - 1) /
-        sampleRate);
-    Serial.printf("Reply audio: %u Hz, %u channel(s), %.2f seconds.\n",
-                  static_cast<unsigned>(sampleRate), channels,
-                  static_cast<double>(inputFrames) / sampleRate);
-    setLeds(false, true); // LED5: assistant is speaking
-    Serial.println("Playing assistant reply...");
-
-    size_t outPosition = 0;
-    while (outPosition < outputFrames) {
-        const size_t frames = min(I2S_FRAMES_PER_BUFFER, outputFrames - outPosition);
-        for (size_t i = 0; i < frames; ++i) {
-            const double sourcePos =
-                static_cast<double>(outPosition + i) * sampleRate / SAMPLE_RATE_HZ;
-            size_t index0 = static_cast<size_t>(sourcePos);
-            if (index0 >= inputFrames) index0 = inputFrames - 1;
-            const size_t index1 = min(index0 + 1, inputFrames - 1);
-            const double fraction = sourcePos - index0;
-
-            auto monoAt = [&](size_t index) -> int16_t {
-                const size_t offset = index * channels * 2;
-                const int16_t left = static_cast<int16_t>(readLe16(audioData + offset));
-                if (channels == 1) return left;
-                const int16_t right = static_cast<int16_t>(readLe16(audioData + offset + 2));
-                return static_cast<int16_t>((static_cast<int32_t>(left) + right) / 2);
-            };
-
-            const double a = monoAt(index0);
-            const double b = monoAt(index1);
-            const int16_t sample = static_cast<int16_t>(a + (b - a) * fraction);
-            outputBuffer[i * 2] = sample;
-            outputBuffer[i * 2 + 1] = sample;
-        }
-
-        const size_t bytes = frames * 2 * sizeof(int16_t);
-        const size_t written = audioKit.write(outputBuffer, bytes);
-        if (written != bytes) {
-            Serial.printf("WARNING: I2S wrote %u of %u bytes.\n",
-                          static_cast<unsigned>(written), static_cast<unsigned>(bytes));
-            break;
-        }
-        outPosition += frames;
+    WiFiClientSecure resultClient;
+    resultClient.setInsecure();
+    HTTPClient resultHttp;
+    const String resultUrl = String(ASSISTANT_BASE_URL) +
+        "/voice/jobs/" + jobId + "/result/stream";
+    if (!resultHttp.begin(resultClient, resultUrl)) return false;
+    resultHttp.setTimeout(API_TIMEOUT_MS);
+    resultHttp.addHeader("Authorization", makeAuthorizationHeader());
+    const int resultStatus = resultHttp.GET();
+    if (resultStatus != HTTP_CODE_OK) {
+        Serial.printf("Voice result HTTP %d\n", resultStatus);
+        if (resultStatus > 0) Serial.println(resultHttp.getString());
+        resultHttp.end();
+        setLeds(false, false);
+        return false;
     }
 
-    heap_caps_free(audioData);
+    const int resultLength = resultHttp.getSize();
+    if (resultLength <= static_cast<int>(WAV_HEADER_SIZE) ||
+        resultLength > static_cast<int>(MAX_RESPONSE_AUDIO_BYTES)) {
+        Serial.printf("Unsupported result size: %d\n", resultLength);
+        resultHttp.end();
+        setLeds(false, false);
+        return false;
+    }
+    uint8_t* resultData = static_cast<uint8_t*>(
+        heap_caps_malloc(static_cast<size_t>(resultLength), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!resultData) {
+        resultHttp.end();
+        setLeds(false, false);
+        return false;
+    }
+    WiFiClient* resultStream = resultHttp.getStreamPtr();
+    size_t resultReceived = 0;
+    const uint32_t resultStarted = millis();
+    while (resultReceived < static_cast<size_t>(resultLength) &&
+           static_cast<uint32_t>(millis() - resultStarted) < API_TIMEOUT_MS) {
+        const size_t count = resultStream->readBytes(
+            reinterpret_cast<char*>(resultData + resultReceived),
+            min(static_cast<size_t>(1024), static_cast<size_t>(resultLength) - resultReceived));
+        if (count == 0) break;
+        resultReceived += count;
+    }
+    resultHttp.end();
+    const bool played = resultReceived == static_cast<size_t>(resultLength) &&
+                        playWavBuffer(resultData, resultReceived);
+    heap_caps_free(resultData);
     setLeds(false, false);
-    Serial.println("Assistant reply playback finished.");
-    return true;
+    Serial.println(played ? "Assistant reply playback finished." :
+                            "Assistant reply playback failed.");
+    return played;
 }
 
 bool initializeAudio() {
