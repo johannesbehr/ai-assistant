@@ -123,11 +123,11 @@ class OpusStreamEncoder:
         )
         if not self._encoder or error.value != 0:
             raise RuntimeError(f"Could not create Opus encoder: {error.value}")
+        self.closed = False
         # OPUS_SET_BITRATE_REQUEST = 4002
         if self._lib.opus_encoder_ctl(self._encoder, 4002, ctypes.c_int(bitrate)) != 0:
             self.close()
             raise RuntimeError("Could not configure Opus bitrate")
-        self.closed = False
 
     def encode_frame(self, pcm):
         if self.closed or len(pcm) != SAMPLES_PER_PACKET:
@@ -157,8 +157,8 @@ def encode_wav_to_opus_stream(audio_data: bytes) -> bytes:
         channels = wav.getnchannels()
         sample_width = wav.getsampwidth()
         sample_rate = wav.getframerate()
-        if sample_width != 2 or channels not in (1, 2):
-            raise ValueError("Piper WAV must be 16-bit mono or stereo")
+        if sample_width != 2 or channels not in (1, 2) or sample_rate <= 0:
+            raise ValueError("Piper WAV must be 16-bit mono or stereo with a valid sample rate")
         raw = wav.readframes(wav.getnframes())
 
     total_frames = len(raw) // (sample_width * channels)
