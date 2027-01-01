@@ -853,6 +853,29 @@ def stream_voice_job_result_opus(job_id: str, _: str = Depends(admin_auth)):
     return Response(content=opus_audio, media_type="application/octet-stream", headers=headers)
 
 
+@app.get("/voice/wait-sounds/{name}/opus-stream")
+def get_wait_sound_opus(name: str, _: str = Depends(admin_auth)):
+    if name not in WAIT_SOUND_TEXTS:
+        raise HTTPException(status_code=404, detail="Unbekannter Warteklang")
+    path = WAIT_AUDIO_DIR / f"{name}.wav"
+    if not path.exists():
+        try:
+            WAIT_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+            audio = synthesize(WAIT_SOUND_TEXTS[name])
+            path.write_bytes(audio)
+        except Exception as error:
+            raise HTTPException(status_code=503, detail=f"Warteklang nicht verfügbar: {error}")
+    try:
+        wav_audio = path.read_bytes()
+        opus_audio = encode_wav_to_opus_stream(wav_audio)
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=f"Warteklang konnte nicht kodiert werden: {error}")
+    return Response(
+        content=opus_audio,
+        media_type="application/octet-stream",
+        headers={"Content-Length": str(len(opus_audio))}
+    )
+
 @app.get("/voice/wait-sounds/{name}")
 def get_wait_sound(name: str, _: str = Depends(admin_auth)):
     if name not in WAIT_SOUND_TEXTS:
