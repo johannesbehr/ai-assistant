@@ -48,3 +48,21 @@ Whisper und Piper sind zusätzlich nur auf `127.0.0.1` des Hosts veröffentlicht
 ## Geheimnisse und Daten
 
 Keine echten API-Schlüssel, Passwörter, persönlichen Hostdetails oder vollständigen Live-Konfigurationsdateien in Dokumentation oder Git einfügen. `.env` und `data/config.json` sind deployment-spezifisch.
+
+
+## Standort, Uhrzeit, Wetter und Nachrichten
+
+Das Gateway verwendet standardmäßig die Zeitzone `Europe/Berlin` und den festen Standort `Braunschweig-Ölper`. Diese Werte sowie die Wetterkoordinaten werden im Gateway-Service in `docker-compose.yml` gesetzt:
+
+- `ASSISTANT_TIMEZONE`: IANA-Zeitzone, standardmäßig `Europe/Berlin`
+- `ASSISTANT_LOCATION`: Standortbezeichnung, standardmäßig `Braunschweig-Ölper`
+- `WEATHER_LATITUDE` / `WEATHER_LONGITUDE`: Koordinaten für Open-Meteo (Ölper)
+- `NEWS_FEED_URL`: optionaler RSS-Feed für allgemeine Nachrichten
+
+Das Gateway stellt dem Modell drei Werkzeuge bereit:
+
+- `get_datetime`: aktuelles Datum, Wochentag und Uhrzeit.
+- `get_weather`: aktuelle Bedingungen und eine kurze Vorhersage über die Open-Meteo-API.
+- `get_news`: aktuelle Schlagzeilen aus Tagesschau-RSS-Feeds (allgemein, Inland, Ausland, Wirtschaft und Wissen).
+
+Für Datum und Uhrzeit wird zusätzlich der aktuelle lokale Zeitpunkt als Systemkontext übergeben. Wetter und Nachrichten werden bei einem Werkzeugaufruf live abgerufen; dafür sind ausgehende HTTPS-Verbindungen des Gateway-Containers erforderlich. Für Open-Meteo und die RSS-Feeds wird kein API-Schlüssel benötigt.
