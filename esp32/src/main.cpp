@@ -315,6 +315,118 @@ bool playWavBuffer(const uint8_t* audioData, size_t totalBytes) {
     return true;
 }
 
+bool downloadAndPlayOpusStream(const String& path) {
+    const uint32_t startedAt = millis();
+    Serial.printf("[T+%lu ms] OPUS_DOWNLINK_START %s\n",
+                  static_cast<unsigned long>(startedAt), path.c_str());
+
+    // Wait until any queued wait cue has finished using the I2S device.
+    while (uxQueueMessagesWaiting(audioQueue) > 0) delay(10);
+    delay(20);
+
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    if (!http.begin(client, String(ASSISTANT_BASE_URL) + path)) return false;
+    http.setTimeout(API_TIMEOUT_MS);
+    http.addHeader("Authorization", makeAuthorizationHeader());
+
+    const int status = http.GET();
+    if (status != HTTP_CODE_OK) {
+        Serial.printf("Opus response GET failed: HTTP %d\n", status);
+        if (status > 0) Serial.println(http.getString());
+        http.end();
+        return false;
+    }
+
+    const int length = http.getSize();
+    if (length <= 0 || length > static_cast<int>(MAX_RESPONSE_AUDIO_BYTES)) {
+        Serial.printf("Unsupported Opus response size: %d\n", length);
+        http.end();
+        return false;
+    }
+
+    WiFiClient* stream = http.getStreamPtr();
+    int decoderError = OPUS_OK;
+    OpusDecoder* decoder = opus_decoder_create(SAMPLE_RATE_HZ, 1, &decoderError);
+    if (!decoder || decoderError != OPUS_OK) {
+        Serial.printf("Opus downlink decoder init failed: %d\n", decoderError);
+        if (decoder) opus_decoder_destroy(decoder);
+        http.end();
+        return false;
+    }
+
+    setLeds(false, true);
+    int16_t decoded[1920];
+    uint8_t packet[1275];
+    size_t received = 0;
+    size_t framesPlayed = 0;
+    bool ok = true;
+
+    while (received < static_cast<size_t>(length)) {
+        uint8_t header[2];
+        const size_t headerBytes = stream->readBytes(
+            reinterpret_cast<char*>(header), sizeof(header));
+        if (headerBytes != sizeof(header)) {
+            Serial.println("Opus downlink: incomplete packet header.");
+            ok = false;
+            break;
+        }
+        received += sizeof(header);
+        const size_t packetBytes =
+            (static_cast<size_t>(header[0]) << 8) | header[1];
+        if (packetBytes == 0 || packetBytes > sizeof(packet) ||
+            received + packetBytes > static_cast<size_t>(length)) {
+            Serial.printf("Opus downlink: invalid packet length %u.\n",
+                          static_cast<unsigned>(packetBytes));
+            ok = false;
+            break;
+        }
+
+        const size_t payloadBytes = stream->readBytes(
+            reinterpret_cast<char*>(packet), packetBytes);
+        if (payloadBytes != packetBytes) {
+            Serial.println("Opus downlink: incomplete packet payload.");
+            ok = false;
+            break;
+        }
+        received += payloadBytes;
+
+        const int samples = opus_decode(
+            decoder, packet, static_cast<opus_int32>(packetBytes),
+            decoded, 1920, 0);
+        if (samples != 320) {
+            Serial.printf("Opus downlink: decode failed (%d samples).\n", samples);
+            ok = false;
+            break;
+        }
+
+        for (size_t i = 0; i < 320; ++i) {
+            outputBuffer[i * 2] = decoded[i];
+            outputBuffer[i * 2 + 1] = decoded[i];
+        }
+        const size_t outputBytes = 320 * 2 * sizeof(int16_t);
+        if (audioKit.write(outputBuffer, outputBytes) != outputBytes) {
+            Serial.println("Opus downlink: I2S write failed.");
+            ok = false;
+            break;
+        }
+        ++framesPlayed;
+        if ((framesPlayed % 50) == 0) vTaskDelay(pdMS_TO_TICKS(1));
+    }
+
+    opus_decoder_destroy(decoder);
+    http.end();
+    setLeds(false, false);
+    Serial.printf("[T+%lu ms] OPUS_DOWNLINK_%s frames=%u bytes=%u ",
+                  static_cast<unsigned long>(millis()),
+                  ok ? "DONE" : "FAILED",
+                  static_cast<unsigned>(framesPlayed),
+                  static_cast<unsigned>(received));
+    logTick("OPUS_DOWNLINK_DURATION", startedAt);
+    return ok && received == static_cast<size_t>(length);
+}
+
 bool downloadAudioBuffer(const String& path, uint8_t*& data, size_t& received) {
     const uint32_t downloadStartedAt = millis();
     Serial.printf("[T+%lu ms] DOWNLOAD_START %s\n",
@@ -790,34 +902,14 @@ bool uploadRecordingAndPlayReply() {
 
     logTick("JOB_PROCESSING_TOTAL", requestStartedAt);
     logEvent("FINAL_REPLY_DOWNLOAD_BEGIN");
-    uint8_t* resultData = nullptr;
-    size_t resultReceived = 0;
-    if (!downloadAudioBuffer(String("/voice/jobs/") + jobId + "/result/stream",
-                             resultData, resultReceived)) {
-        setLeds(false, false);
-        return false;
-    }
-
-    finalPlaybackDone = false;
-    if (!queueAudio(resultData, resultReceived, true)) {
-        heap_caps_free(resultData);
-        setLeds(false, false);
-        return false;
-    }
-
-    // The network work is finished. Wait only for the audio task to finish
-    // the already queued clips; it has been playing cues during polling/download.
-    logEvent("FINAL_REPLY_QUEUED");
-    const uint32_t playbackWaitStarted = millis();
-    while (!finalPlaybackDone &&
-           static_cast<uint32_t>(millis() - playbackWaitStarted) < JOB_MAX_WAIT_MS) {
-        delay(10);
-    }
+    // Decode and play each Opus packet as it arrives instead of buffering a WAV.
+    const bool playbackOk = downloadAndPlayOpusStream(
+        String("/voice/jobs/") + jobId + "/result/opus-stream");
     setLeds(false, false);
-    Serial.println(finalPlaybackDone ? "Assistant reply playback finished." :
-                                       "Assistant reply playback timed out.");
+    Serial.println(playbackOk ? "Assistant reply playback finished." :
+                                "Assistant reply playback failed.");
     logTick("REQUEST_TOTAL", requestStartedAt);
-    return finalPlaybackDone;
+    return playbackOk;
 }
 
 bool initializeAudio() {
@@ -986,7 +1078,7 @@ void setup() {
     Serial.println("========================================");
     Serial.println("AI Voice Assistant - ESP32");
     Serial.println("Firmware: 0.3.0-opus-uplink");
-    Serial.println("Audio: Opus uplink + WAV downlink");
+    Serial.println("Audio: Opus uplink + Opus downlink");
     Serial.printf("Board: %s\n", board_config::BOARD_NAME);
     Serial.printf("Codec: %s\n", board_config::CODEC_NAME);
     Serial.println("========================================");
