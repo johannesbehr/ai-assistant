@@ -21,6 +21,7 @@ namespace {
 constexpr uint32_t SAMPLE_RATE_HZ = 16000;
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
 constexpr uint32_t API_TIMEOUT_MS = 180000;
+constexpr uint16_t HTTP_CLIENT_TIMEOUT_MS = 60000;
 constexpr uint32_t JOB_POLL_INTERVAL_MS = 900;
 constexpr uint32_t JOB_MAX_WAIT_MS = 240000;
 constexpr size_t WAV_HEADER_SIZE = 44;
@@ -183,7 +184,7 @@ bool testAssistantGateway() {
         return false;
     }
 
-    http.setTimeout(API_TIMEOUT_MS);
+    http.setTimeout(HTTP_CLIENT_TIMEOUT_MS);
 
     const String credentials = String(ASSISTANT_USER) + ":" + String(ASSISTANT_PASSWORD);
     unsigned char encoded[256];
@@ -328,7 +329,7 @@ bool downloadAndPlayOpusStream(const String& path) {
     client.setInsecure();
     HTTPClient http;
     if (!http.begin(client, String(ASSISTANT_BASE_URL) + path)) return false;
-    http.setTimeout(API_TIMEOUT_MS);
+    http.setTimeout(HTTP_CLIENT_TIMEOUT_MS);
     http.addHeader("Authorization", makeAuthorizationHeader());
 
     const int status = http.GET();
@@ -446,7 +447,7 @@ bool downloadAudioBuffer(const String& path, uint8_t*& data, size_t& received) {
     client.setInsecure();
     HTTPClient http;
     if (!http.begin(client, String(ASSISTANT_BASE_URL) + path)) return false;
-    http.setTimeout(API_TIMEOUT_MS);
+    http.setTimeout(HTTP_CLIENT_TIMEOUT_MS);
     http.addHeader("Authorization", makeAuthorizationHeader());
     const int status = http.GET();
     if (status != HTTP_CODE_OK) {
@@ -790,7 +791,7 @@ bool encodeRecordingToOpusStream(uint8_t*& body, size_t& bodyBytes) {
 }
 
 struct OpusUploadTaskContext {
-    const uint8_t* body = nullptr;
+    uint8_t* body = nullptr;
     size_t bodyBytes = 0;
     int status = HTTPC_ERROR_CONNECTION_REFUSED;
     String response;
@@ -813,7 +814,7 @@ void opusUploadWorkerTask(void* parameter) {
     int status = HTTPC_ERROR_CONNECTION_REFUSED;
     String response;
     if (http.begin(client, uploadUrl)) {
-        http.setTimeout(API_TIMEOUT_MS);
+        http.setTimeout(HTTP_CLIENT_TIMEOUT_MS);
         http.addHeader("Authorization", makeAuthorizationHeader());
         http.addHeader("Content-Type", "application/octet-stream");
         status = http.POST(context->body, context->bodyBytes);
@@ -827,7 +828,7 @@ void opusUploadWorkerTask(void* parameter) {
     vTaskDelete(nullptr);
 }
 
-bool postOpusUploadInTask(const uint8_t* body, size_t bodyBytes,
+bool postOpusUploadInTask(uint8_t* body, size_t bodyBytes,
                           int& status, String& response) {
     opusUploadTaskContext.body = body;
     opusUploadTaskContext.bodyBytes = bodyBytes;
