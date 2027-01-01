@@ -112,6 +112,9 @@ class OpusStreamEncoder:
             ctypes.c_void_p, ctypes.c_int
         ]
         self._lib.opus_encode.restype = ctypes.c_int
+        # The function is variadic; declare the fixed pointer and request
+        # arguments so ctypes does not truncate the encoder pointer.
+        self._lib.opus_encoder_ctl.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self._lib.opus_encoder_ctl.restype = ctypes.c_int
         self._lib.opus_encoder_destroy.argtypes = [ctypes.c_void_p]
         self._lib.opus_encoder_destroy.restype = None
