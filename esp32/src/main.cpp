@@ -6,7 +6,7 @@
 
 namespace {
 constexpr uint32_t SAMPLE_RATE_HZ = 16000;
-constexpr uint32_t MAX_RECORDING_SECONDS = 5;
+constexpr uint32_t MAX_RECORDING_SECONDS = 2;
 constexpr size_t MAX_RECORDING_SAMPLES =
     SAMPLE_RATE_HZ * MAX_RECORDING_SECONDS;
 constexpr size_t I2S_FRAMES_PER_BUFFER = 256;
