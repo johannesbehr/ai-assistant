@@ -817,6 +817,23 @@ bool uploadRecordingAndPlayReply() {
     http.addHeader("Content-Type", "application/octet-stream");
     setLeds(true, true);
     Serial.printf("Uploading %.2f seconds as Opus...\n", static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
+
+    // Check for earlier memory corruption before entering the TLS/HTTP stack.
+    Serial.printf("UPLOAD_DIAG body=%p bytes=%u internal_free=%u psram_free=%u loop_stack_hwm=%u\n",
+                  body,
+                  static_cast<unsigned>(bodyBytes),
+                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+    const bool heapIntact = heap_caps_check_integrity_all(true);
+    Serial.printf("UPLOAD_DIAG_HEAP_%s\n", heapIntact ? "OK" : "CORRUPT");
+    if (!heapIntact) {
+        heap_caps_free(body);
+        http.end();
+        setLeds(false, false);
+        return false;
+    }
+
     const uint32_t uploadStartedAt = millis();
     Serial.printf("[T+%lu ms] OPUS_UPLOAD_START bytes=%u\n", static_cast<unsigned long>(uploadStartedAt), static_cast<unsigned>(bodyBytes));
     const int status = http.POST(body, bodyBytes);
