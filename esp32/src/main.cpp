@@ -61,7 +61,7 @@ bool initializeWiFi() {
     Serial.println(WiFi.SSID());
     Serial.print("IP address: ");
     Serial.println(WiFi.localIP());
-    Serial.printf("Signal strength: %d dBm\\n", WiFi.RSSI());
+    Serial.printf("Signal strength: %d dBm\n", WiFi.RSSI());
     return true;
 }
 
