@@ -16,3 +16,14 @@
 - `ai-piper`: internal text-to-speech endpoint.
 
 The gateway communicates with speech services over the Docker network. Provider keys and admin credentials belong in local environment/config files, never in source control.
+
+
+## Model tools
+
+The gateway exposes server-side tools to the configured model using OpenAI-compatible function calling. The initial tools are:
+
+- `get_datetime` for the local date and time in `Europe/Berlin`.
+- `get_weather` for Braunschweig-Ölper using Open-Meteo.
+- `get_news` for current Tagesschau RSS headlines.
+
+The model may request one or more tools during a response. The gateway executes each request, adds the result to the conversation, and asks the model to formulate the final answer. The ESP32 API remains unchanged.
