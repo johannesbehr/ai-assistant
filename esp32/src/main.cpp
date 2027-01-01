@@ -54,6 +54,7 @@ struct AudioQueueItem {
 
 QueueHandle_t audioQueue = nullptr;
 volatile bool finalPlaybackDone = false;
+volatile bool audioPlaybackActive = false;
 int16_t* recording = nullptr; // Allocated in external PSRAM
 int16_t inputBuffer[I2S_BUFFER_SAMPLES];
 int16_t outputBuffer[I2S_BUFFER_SAMPLES];
@@ -321,8 +322,7 @@ bool downloadAndPlayOpusStream(const String& path) {
                   static_cast<unsigned long>(startedAt), path.c_str());
 
     // Wait until any queued wait cue has finished using the I2S device.
-    while (uxQueueMessagesWaiting(audioQueue) > 0) delay(10);
-    delay(20);
+    while (audioPlaybackActive || uxQueueMessagesWaiting(audioQueue) > 0) delay(10);
 
     WiFiClientSecure client;
     client.setInsecure();
@@ -401,16 +401,24 @@ bool downloadAndPlayOpusStream(const String& path) {
             break;
         }
 
-        for (size_t i = 0; i < 320; ++i) {
-            outputBuffer[i * 2] = decoded[i];
-            outputBuffer[i * 2 + 1] = decoded[i];
+        size_t outputPosition = 0;
+        while (outputPosition < 320) {
+            const size_t frames = min(I2S_FRAMES_PER_BUFFER,
+                                      static_cast<size_t>(320) - outputPosition);
+            for (size_t i = 0; i < frames; ++i) {
+                const int16_t sample = decoded[outputPosition + i];
+                outputBuffer[i * 2] = sample;
+                outputBuffer[i * 2 + 1] = sample;
+            }
+            const size_t outputBytes = frames * 2 * sizeof(int16_t);
+            if (audioKit.write(outputBuffer, outputBytes) != outputBytes) {
+                Serial.println("Opus downlink: I2S write failed.");
+                ok = false;
+                break;
+            }
+            outputPosition += frames;
         }
-        const size_t outputBytes = 320 * 2 * sizeof(int16_t);
-        if (audioKit.write(outputBuffer, outputBytes) != outputBytes) {
-            Serial.println("Opus downlink: I2S write failed.");
-            ok = false;
-            break;
-        }
+        if (!ok) break;
         ++framesPlayed;
         if ((framesPlayed % 50) == 0) vTaskDelay(pdMS_TO_TICKS(1));
     }
@@ -510,7 +518,9 @@ void audioPlaybackTask(void* parameter) {
                           static_cast<unsigned long>(millis()),
                           static_cast<unsigned>(item.length),
                           item.isFinalReply ? " FINAL" : " WAIT");
+            audioPlaybackActive = true;
             const bool ok = playWavBuffer(item.data, item.length);
+            audioPlaybackActive = false;
             heap_caps_free(item.data);
             if (item.isFinalReply) {
                 Serial.println(ok ? "Audio task: final reply finished." :
