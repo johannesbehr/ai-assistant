@@ -697,6 +697,68 @@ async def create_voice_job(
             "wait_sounds": voice_jobs[job_id]["wait_sounds"]}
 
 
+@app.post("/voice/opus-stream")
+async def create_opus_voice_job(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    session_id: str | None = None,
+    _: str = Depends(admin_auth)
+):
+    """Receive length-prefixed 20 ms Opus packets as a streaming HTTP body."""
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/octet-stream":
+        raise HTTPException(status_code=415, detail="Content-Type muss application/octet-stream sein")
+
+    decoder = None
+    received_bytes = 0
+    frame_count = 0
+    try:
+        decoder = OpusStreamDecoder()
+        async for chunk in request.stream():
+            received_bytes += len(chunk)
+            if received_bytes > 2 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Opus-Aufnahme ist zu groß")
+            decoder.feed(chunk)
+        decoder.finish()
+        frame_count = decoder.frames_decoded
+        audio_data = decoder.to_wav()
+    except HTTPException:
+        raise
+    except (ValueError, RuntimeError) as error:
+        raise HTTPException(status_code=400, detail=f"Ungültiger Opus-Stream: {error}")
+    finally:
+        if decoder is not None:
+            decoder.close()
+
+    cleanup_voice_jobs()
+    job_id = str(uuid.uuid4())
+    session_id = session_id or str(uuid.uuid4())
+    with voice_jobs_lock:
+        if len(voice_jobs) >= MAX_VOICE_JOBS:
+            raise HTTPException(status_code=503, detail="Zu viele laufende Sprachaufträge")
+        first_sound = choose_wait_sound()
+        voice_jobs[job_id] = {
+            "status": "processing", "created_at": time.time(),
+            "session_id": session_id, "wait_sounds": [
+                {"sequence": 1, "name": first_sound,
+                 "url": f"/voice/wait-sounds/{first_sound}"}
+            ]
+        }
+
+    print(
+        f"OPUS-UPLOAD {job_id}: frames={frame_count} "
+        f"pcm_bytes={len(audio_data) - 44} wire_bytes={received_bytes}",
+        flush=True
+    )
+    background_tasks.add_task(
+        process_voice_job, job_id, audio_data, "recording.wav",
+        "audio/wav", session_id
+    )
+    return {
+        "job_id": job_id, "session_id": session_id, "status": "processing",
+        "wait_sounds": voice_jobs[job_id]["wait_sounds"]
+    }
+
 @app.get("/voice/jobs/{job_id}")
 def get_voice_job(job_id: str, after: int = 0, _: str = Depends(admin_auth)):
     with voice_jobs_lock:
