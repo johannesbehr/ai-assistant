@@ -52,6 +52,15 @@ bool initializeAudio() {
         Serial.println("WARNING: Codec volume setting failed.");
     }
 
+    // Increase the ES8388 microphone preamplifier gain.
+    // 18 dB is a strong first step while leaving 6 dB headroom
+    // below the codec's maximum setting of 24 dB.
+    if (es8388_set_mic_gain(MIC_GAIN_18DB) != ESP_OK) {
+        Serial.println("WARNING: Could not set microphone gain.");
+    } else {
+        Serial.println("Microphone preamp gain: +18 dB");
+    }
+
     pinMode(KEY_REC, INPUT);
     pinMode(KEY_PLAY, INPUT_PULLUP);
     pinMode(KEY_VOLUME_DOWN, INPUT_PULLUP);
