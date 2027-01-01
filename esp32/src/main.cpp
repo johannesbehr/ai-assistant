@@ -97,12 +97,12 @@ bool testAssistantGateway() {
         credentials.length());
 
     if (encodeResult != 0) {
-        Serial.printf("ERROR: Could not encode HTTP credentials (%d).\\n", encodeResult);
+        Serial.printf("ERROR: Could not encode HTTP credentials (%d).\n", encodeResult);
         http.end();
         return false;
     }
 
-    encoded[encodedLength] = '\\0';
+    encoded[encodedLength] = '\0';
     http.addHeader("Authorization", "Basic " + String(reinterpret_cast<char*>(encoded)));
 
     const int status = http.GET();
@@ -114,11 +114,11 @@ bool testAssistantGateway() {
         return true;
     }
 
-    Serial.printf("AI Assistant gateway returned HTTP %d\\n", status);
+    Serial.printf("AI Assistant gateway returned HTTP %d\n", status);
     if (status > 0) {
         Serial.println(http.getString());
     } else {
-        Serial.printf("HTTPS error: %s\\n", http.errorToString(status).c_str());
+        Serial.printf("HTTPS error: %s\n", http.errorToString(status).c_str());
     }
     http.end();
     return false;
