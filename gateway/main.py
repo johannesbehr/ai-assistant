@@ -15,7 +15,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, UploadFile, HTTPException, Depends, Form, BackgroundTasks, Request
-from opus_codec import OpusStreamDecoder
+from opus_codec import OpusStreamDecoder, encode_wav_to_opus_stream
 from fastapi.responses import Response, FileResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
@@ -818,6 +818,39 @@ def stream_voice_job_result(job_id: str, _: str = Depends(admin_auth)):
             yield audio[offset:offset + chunk_size]
 
     return StreamingResponse(chunks(), media_type="audio/wav", headers=headers)
+
+
+@app.get("/voice/jobs/{job_id}/result/opus-stream")
+def stream_voice_job_result_opus(job_id: str, _: str = Depends(admin_auth)):
+    """Return a length-prefixed Opus response; the ESP32 decodes while receiving."""
+    with voice_jobs_lock:
+        job = voice_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Sprachauftrag nicht gefunden oder abgelaufen")
+        if job["status"] == "processing":
+            raise HTTPException(status_code=409, detail="Antwort wird noch verarbeitet")
+        if job["status"] == "failed":
+            raise HTTPException(status_code=502, detail=job.get("error", "Sprachauftrag fehlgeschlagen"))
+        audio = job["audio"]
+        headers = {
+            "X-Session-ID": job["session_id"],
+            "X-Transcript": " ".join(job["transcript"].split())[:500].encode("latin-1", "replace").decode("latin-1"),
+            "X-Assistant-Reply": " ".join(job["answer"].split())[:500].encode("latin-1", "replace").decode("latin-1")
+        }
+
+    try:
+        opus_audio = encode_wav_to_opus_stream(audio)
+    except Exception as error:
+        print(f"OPUS-DOWNLINK {job_id}: encoding failed: {error}", flush=True)
+        raise HTTPException(status_code=500, detail="Opus-Kodierung der Antwort fehlgeschlagen")
+
+    print(
+        f"OPUS-DOWNLINK {job_id}: wav_bytes={len(audio)} "
+        f"opus_bytes={len(opus_audio)}",
+        flush=True
+    )
+    headers["Content-Length"] = str(len(opus_audio))
+    return Response(content=opus_audio, media_type="application/octet-stream", headers=headers)
 
 
 @app.get("/voice/wait-sounds/{name}")
