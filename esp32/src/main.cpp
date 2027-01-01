@@ -575,7 +575,7 @@ bool encodeRecordingToOpusStream(uint8_t*& body, size_t& bodyBytes) {
     int encoderError = OPUS_OK;
     OpusEncoder* encoder = opus_encoder_create(SAMPLE_RATE_HZ, 1, OPUS_APPLICATION_VOIP, &encoderError);
     if (!encoder || encoderError != OPUS_OK) {
-        Serial.printf("ERROR: Opus encoder init failed: %d\\n", encoderError);
+        Serial.printf("ERROR: Opus encoder init failed: %d\n", encoderError);
         if (encoder) opus_encoder_destroy(encoder);
         heap_caps_free(body);
         body = nullptr;
@@ -596,7 +596,7 @@ bool encodeRecordingToOpusStream(uint8_t*& body, size_t& bodyBytes) {
         if (valid < FRAME_SAMPLES) memset(frame + valid, 0, (FRAME_SAMPLES - valid) * sizeof(int16_t));
         const int packetBytes = opus_encode(encoder, frame, FRAME_SAMPLES, packet, sizeof(packet));
         if (packetBytes <= 0 || packetBytes > static_cast<int>(MAX_PACKET_BYTES)) {
-            Serial.printf("ERROR: Opus encode failed at frame %u: %d\\n", static_cast<unsigned>(position / FRAME_SAMPLES), packetBytes);
+            Serial.printf("ERROR: Opus encode failed at frame %u: %d\n", static_cast<unsigned>(position / FRAME_SAMPLES), packetBytes);
             ok = false;
             break;
         }
@@ -615,7 +615,7 @@ bool encodeRecordingToOpusStream(uint8_t*& body, size_t& bodyBytes) {
         return false;
     }
     bodyBytes = written;
-    Serial.printf("OPUS_UPLOAD_ENCODED frames=%u bytes=%u\\n", static_cast<unsigned>(frameCount), static_cast<unsigned>(bodyBytes));
+    Serial.printf("OPUS_UPLOAD_ENCODED frames=%u bytes=%u\n", static_cast<unsigned>(frameCount), static_cast<unsigned>(bodyBytes));
     return true;
 }
 bool uploadRecordingAndPlayReply() {
@@ -645,9 +645,9 @@ bool uploadRecordingAndPlayReply() {
     http.addHeader("Authorization", makeAuthorizationHeader());
     http.addHeader("Content-Type", "application/octet-stream");
     setLeds(true, true);
-    Serial.printf("Uploading %.2f seconds as Opus...\\n", static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
+    Serial.printf("Uploading %.2f seconds as Opus...\n", static_cast<double>(recordedSamples) / SAMPLE_RATE_HZ);
     const uint32_t uploadStartedAt = millis();
-    Serial.printf("[T+%lu ms] OPUS_UPLOAD_START bytes=%u\\n", static_cast<unsigned long>(uploadStartedAt), static_cast<unsigned>(bodyBytes));
+    Serial.printf("[T+%lu ms] OPUS_UPLOAD_START bytes=%u\n", static_cast<unsigned long>(uploadStartedAt), static_cast<unsigned>(bodyBytes));
     const int status = http.POST(body, bodyBytes);
     logTick("UPLOAD_POST_COMPLETE", uploadStartedAt);
     heap_caps_free(body);
@@ -936,8 +936,8 @@ void setup() {
     Serial.println();
     Serial.println("========================================");
     Serial.println("AI Voice Assistant - ESP32");
-    Serial.println("Firmware: 0.2.0-opus-test");
-    Serial.println("Audio: WAV legacy + Opus codec self-test");
+    Serial.println("Firmware: 0.3.0-opus-uplink");
+    Serial.println("Audio: Opus uplink + WAV downlink");
     Serial.printf("Board: %s\n", board_config::BOARD_NAME);
     Serial.printf("Codec: %s\n", board_config::CODEC_NAME);
     Serial.println("========================================");
