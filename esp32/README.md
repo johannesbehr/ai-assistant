@@ -79,3 +79,14 @@ Alle Endpunkte außer `/health` verwenden dieselbe HTTP-Basic-Authentifizierung 
 Die Warte-Audios werden serverseitig mit Piper erzeugt und im Gateway-Datenverzeichnis `/data/wait-sounds` abgelegt. Dadurch muss der ESP32 weder Sprachmodelle noch Textbausteine oder KI-Logik enthalten. Die Dateien können später bei Bedarf durch kontextabhängig erzeugte Zwischenmeldungen ergänzt werden.
 
 **Streaming-Ausbaustufe:** Der Result-Endpunkt überträgt die fertige WAV-Datei bereits in kleinen HTTP-Blöcken. Die eigentliche Sprachausgabe wird derzeit noch vollständig auf dem Server synthetisiert. Als nächster Schritt soll die Firmware WAV-Daten inkrementell abspielen; anschließend kann auch die TTS-Erzeugung selbst auf echtes Live-Streaming umgestellt werden.
+
+## Aktueller Stand: asynchrone Voice-Jobs
+
+Die Firmware verwendet jetzt `POST /voice/jobs` statt des synchronen `/voice`-Aufrufs:
+
+- Aufnahme wird als WAV hochgeladen; der Server antwortet mit Job-ID und Session-ID.
+- Die Firmware fragt den Job alle 900 ms ab und spielt neue Warte-Audio-Ereignisse in Sequenzreihenfolge.
+- Nach Abschluss lädt sie die Antwort über `/voice/jobs/{job_id}/result/stream`.
+- Warte-Audios werden auf dem Server mit Piper erzeugt und über die authentifizierte Schnittstelle geladen.
+
+**Wichtige Einschränkung dieser ersten Integrationsstufe:** Die Firmware puffert jedes einzelne WAV noch vollständig im PSRAM (maximal 2 MiB), bevor sie es abspielt. Der HTTP-Endpunkt liefert die Antwort zwar in Blöcken, aber die Firmware nutzt noch keinen echten Audio-Ringpuffer. Die Aufnahme bleibt ebenfalls im PSRAM, damit sie nach dem Loslassen der Aufnahmetaste übertragen werden kann. Als nächster Optimierungsschritt folgt inkrementelle Wiedergabe mit kleinem Ringpuffer und danach echtes TTS-Streaming.
